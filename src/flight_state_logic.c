@@ -8,7 +8,6 @@
 #define LAUNCH_TIME_THRESH 100u           /* ms */
 #define DESCENT_ALTITUDE_THRESH 200.0f    /* ft */
 #define DESCENT_TIME_THRESH 100u          /* ms */
-#define DEPLOYMENT_ALTITUDE_THRESH 100.0f /* ft above ground */
 #define DEPLOYMENT_TIME_THRESH 100u       /* ms */
 #define LANDED_VELOCITY_THRESH 2.0f       /* ft/s */
 #define LANDED_TIME_THRESH 100U           /* ms */
@@ -28,6 +27,22 @@ uint32_t landed_time = 0;
 uint8_t deployed = 0;
 uint32_t deployed_time;
 uint8_t oscillate = 0;
+
+void FlightState_Deploy(State *current_flight_state) {
+  *current_flight_state = DEPLOYMENT;
+  set_latch_high(GPIOB, SW_2);
+  set_latch_high(GPIOA, SW_3);
+  deployed_time = now_ms();
+  deployed = 1;
+}
+
+void FlightState_LatchPoll(void) {
+  if (deployed && (uint32_t)(now_ms() - deployed_time) >= LATCH_HOLD_TIME) {
+    set_latch_low(GPIOB, SW_2);
+    set_latch_low(GPIOA, SW_3);
+    deployed = 0;
+  }
+}
 
 void FlightState_Update(State *current_flight_state, float altitude,
                         float velocity, float accel, float maxAltitude) {
@@ -89,12 +104,7 @@ void FlightState_Update(State *current_flight_state, float altitude,
 
       if (now_ms() - deployment_start_time >= DEPLOYMENT_TIME_THRESH) {
         deployment_time = now_ms() - deployment_start_time;
-        *current_flight_state = DEPLOYMENT;
-        // GPIOA->BSRR = (1U << 0); // PA0 low = LED on (active-low)
-        set_latch_high(GPIOB, SW_2);
-        set_latch_high(GPIOA, SW_3);
-        deployed_time = now_ms();
-        deployed = 1;
+        FlightState_Deploy(current_flight_state);
         timer = 0;
       }
 

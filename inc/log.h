@@ -34,7 +34,26 @@ typedef struct {
   BufferState state;
 } FlightBuf;
 
+/* Last known flight data from a log that was cut off mid-flight. */
+typedef struct {
+  uint32_t timestamp_ms;
+  uint32_t flight_state; /* State of the newest stored record. */
+  float altitude;        /* ft, post-KF. Up to one flight buffer stale. */
+  float velocity;        /* ft/s, post-KF. Up to one flight buffer stale. */
+  bool ground_valid;
+  float ground_pressure; /* kPa, first stored pre-launch record. */
+} ResumeInfo;
+
+/* Starts the flash probe. Call logger_poll() until logger_booting() is false;
+ * the log scan then runs once (blocking, a few ms per sector in use). */
 void logger_init(flash_t *device);
+bool logger_booting(void);
+/* True if the log was cut off mid-flight. The logger then waits for
+ * logger_set_resume() before it does anything else. */
+bool logger_get_resume_info(ResumeInfo *out);
+/* true: keep appending to the interrupted log. false: normal startup (an
+ * interrupted log reads OCCUPIED and must be dumped and cleared). */
+void logger_set_resume(bool resume);
 void logger_poll(void);
 
 bool logger_request_clear(void);

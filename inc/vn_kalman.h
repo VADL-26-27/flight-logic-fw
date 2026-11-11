@@ -55,6 +55,14 @@ float vn_kf_altitude(const vn_kf_t *kf);  /* m above start, up positive */
 float vn_kf_velocity(const vn_kf_t *kf);  /* m/s, up positive */
 float vn_kf_bias(const vn_kf_t *kf);      /* m/s^2 */
 
+/* Pressure [kPa] -> altitude [m] above p0, standard atmosphere. */
+float vn_kf_pressure_altitude(float p_kpa, float p0_kpa);
+
+/* Restart mid-flight with the original ground reference instead of
+ * re-zeroing on the first sample. h_m, v_mps: best initial estimates; their
+ * variance is set large so the baro pulls them in quickly. */
+void vn_kf_resume(vn_kf_t *kf, float p0_kpa, float h_m, float v_mps);
+
 void updateState(uint8_t* packet, IMUState* state, vn_kf_t* kf);
 
 #ifdef __cplusplus
