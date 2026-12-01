@@ -143,6 +143,7 @@ int main(void) {
   delay_ms(500U);
   last_imu_command_ms = now_ms();
 
+  (void)imu2_init(&imu2); /* H3LIS331DL on SPI2; imu2.ready shows the result */
   logger_init(&flash);
 
   while (1) {
@@ -155,6 +156,8 @@ int main(void) {
     oscillate_led(oscillate);
     spi_poll(&spi1);
     flash_poll(&flash);
+    spi_poll(&spi2);
+    imu2_poll(&imu2); /* Queues raw samples; logged below. */
 
     if (dump_active) {
       poll_dump();
@@ -211,6 +214,15 @@ int main(void) {
             logger_finish();
         }
       }
+    }
+
+    /* IMU #2 raw samples: ground ring before launch, flight log after. */
+    Imu2Sample imu2_sample;
+    while (imu2_take_sample(&imu2, &imu2_sample)) {
+      if (current_flight_state == STANDBY)
+        logger_push_imu2_ground(&imu2_sample);
+      else if (current_flight_state != LANDED)
+        logger_push_imu2_flight(&imu2_sample);
     }
 
     poll_log_commands();

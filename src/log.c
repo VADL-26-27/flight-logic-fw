@@ -6,12 +6,20 @@
 #define LOG_MAGIC 0x31474F4CU /* "LOG1" in little-endian byte order. */
 #define RECORD_BYTES 48U
 #define BLOCK_RECORDS 80U
+#define IMU2_RECORD_BYTES (4U + IMU2_RAW_BYTES) /* timestamp + raw bytes */
 
+/* Block layout: 6-word header, records, CRC-32.
+ * HEADER: count = IMU #2 pre-launch samples, info = IMU #1 pre-launch records.
+ * FOOTER: count = IMU #1 records written, info = IMU #1 dropped records.
+ * IMU2_GROUND / IMU2_FLIGHT: count = samples, each a u32 timestamp_ms plus
+ * the 6 raw output bytes exactly as the H3LIS331DL sent them. */
 typedef enum {
   BLOCK_HEADER = 1,
   BLOCK_GROUND,
   BLOCK_FLIGHT,
-  BLOCK_FOOTER
+  BLOCK_FOOTER,
+  BLOCK_IMU2_GROUND,
+  BLOCK_IMU2_FLIGHT
 } BlockKind;
 
 typedef enum {
@@ -31,6 +39,9 @@ _Static_assert(sizeof(float) == 4U, "Log format requires 32-bit floats");
 _Static_assert(sizeof(IMURecord) == RECORD_BYTES, "Check record buffer sizing");
 _Static_assert(24U + BLOCK_RECORDS * RECORD_BYTES + 4U <= FLASH_SECTOR_SIZE,
                "A log block must fit in one sector");
+_Static_assert(24U + IMU2_BUFFER_RECORDS * IMU2_RECORD_BYTES + 4U <=
+                   FLASH_SECTOR_SIZE,
+               "An IMU #2 block must fit in one sector");
 
 static PreLaunchBuf ground;
 static FlightBuf flight[2];
@@ -41,6 +52,18 @@ static uint32_t ground_index;
 static uint32_t ground_remaining;
 static bool started;
 static bool finishing;
+
+/* IMU #2 */
+static Imu2PreLaunchBuf imu2_ground;
+static Imu2FlightBuf imu2_flight[2];
+static uint8_t imu2_fill_index;
+static uint8_t imu2_write_index;
+static uint32_t imu2_ground_index;
+static uint32_t imu2_ground_remaining;
+static uint32_t imu2_ground_total; /* Pre-launch samples, for the HEADER. */
+static uint32_t imu2_records_written;
+static volatile uint32_t imu2_dropped_records; /* Inspect in debugger. */
+static bool prefer_imu2; /* Take turns when both IMUs have a block ready. */
 
 static flash_t *storage;
 static volatile LoggerStatus logger_status; /* Inspect in debugger. */
@@ -89,6 +112,12 @@ static void put_record(uint32_t *length, const IMURecord *record) {
   put_word(length, (uint32_t)record->flightState);
 }
 
+static void put_imu2_record(uint32_t *length, const Imu2Sample *sample) {
+  put_word(length, sample->timestamp_ms);
+  memcpy(&block[*length], sample->raw, IMU2_RAW_BYTES);
+  *length += IMU2_RAW_BYTES;
+}
+
 static uint32_t block_crc(uint32_t length) {
   uint32_t crc = UINT32_MAX;
   for (uint32_t i = 0; i < length; ++i) {
@@ -118,6 +147,14 @@ static void write_block(BlockKind kind, uint32_t count, uint32_t info) {
   } else if (kind == BLOCK_FLIGHT) {
     for (uint32_t i = 0; i < count; ++i)
       put_record(&length, &flight[write_index].records[flight_offset + i]);
+  } else if (kind == BLOCK_IMU2_GROUND) {
+    for (uint32_t i = 0; i < count; ++i)
+      put_imu2_record(
+          &length,
+          &imu2_ground.records[(imu2_ground_index + i) % IMU2_PRELAUNCH_RECORDS]);
+  } else if (kind == BLOCK_IMU2_FLIGHT) {
+    for (uint32_t i = 0; i < count; ++i)
+      put_imu2_record(&length, &imu2_flight[imu2_write_index].records[i]);
   }
   put_word(&length, block_crc(length));
 
@@ -129,6 +166,8 @@ static void write_block(BlockKind kind, uint32_t count, uint32_t info) {
   pending_records = count;
   if (kind == BLOCK_FLIGHT)
     flight[write_index].state = LOG_BUF_WRITING;
+  else if (kind == BLOCK_IMU2_FLIGHT)
+    imu2_flight[imu2_write_index].state = LOG_BUF_WRITING;
   logger_status = LOGGER_WRITING;
 }
 
@@ -151,6 +190,18 @@ static void write_complete(void) {
       flight_offset = 0;
       write_index ^= 1U;
     }
+  } else if (pending_kind == BLOCK_IMU2_GROUND) {
+    imu2_ground_index =
+        (imu2_ground_index + pending_records) % IMU2_PRELAUNCH_RECORDS;
+    imu2_ground_remaining -= pending_records;
+    imu2_records_written += pending_records;
+  } else if (pending_kind == BLOCK_IMU2_FLIGHT) {
+    /* An IMU #2 flight buffer always fits in one block. */
+    Imu2FlightBuf *buffer = &imu2_flight[imu2_write_index];
+    imu2_records_written += pending_records;
+    buffer->count = 0;
+    buffer->state = LOG_BUF_FREE;
+    imu2_write_index ^= 1U;
   }
   ++block_sequence;
   sector += FLASH_SECTOR_SIZE;
@@ -215,6 +266,12 @@ static void clear_complete(void) {
   flight[0].state = flight[1].state = LOG_BUF_FREE;
   fill_index = write_index = 0;
   flight_offset = block_sequence = records_written = dropped_records = 0;
+  imu2_flight[0].count = imu2_flight[1].count = 0;
+  imu2_flight[0].state = imu2_flight[1].state = LOG_BUF_FREE;
+  imu2_fill_index = imu2_write_index = 0;
+  imu2_ground_remaining = imu2_ground_total = 0;
+  imu2_records_written = imu2_dropped_records = 0;
+  prefer_imu2 = false;
   started = finishing = false;
   logger_status = LOGGER_READY;
 }
@@ -308,7 +365,38 @@ void logger_start(void) {
   ground_index = (ground.next_write + PRELAUNCH_RECORDS - ground.count) %
                  PRELAUNCH_RECORDS;
   ground_remaining = ground.count;
+
+  imu2_ground_index =
+      (imu2_ground.next_write + IMU2_PRELAUNCH_RECORDS - imu2_ground.count) %
+      IMU2_PRELAUNCH_RECORDS;
+  imu2_ground_remaining = imu2_ground_total = imu2_ground.count;
   started = true;
+}
+
+void logger_push_imu2_ground(const Imu2Sample *sample) {
+  if (started)
+    return; /* Pre-launch ring is frozen once logging starts. */
+  imu2_ground.records[imu2_ground.next_write] = *sample;
+  imu2_ground.next_write = (imu2_ground.next_write + 1U) % IMU2_PRELAUNCH_RECORDS;
+  if (imu2_ground.count < IMU2_PRELAUNCH_RECORDS)
+    ++imu2_ground.count;
+}
+
+void logger_push_imu2_flight(const Imu2Sample *sample) {
+  if (!started || finishing || logger_status >= LOGGER_OCCUPIED)
+    return;
+
+  Imu2FlightBuf *buffer = &imu2_flight[imu2_fill_index];
+  if (buffer->state != LOG_BUF_FREE && buffer->state != LOG_BUF_FILLING) {
+    ++imu2_dropped_records; /* Both buffers waiting on the flash. */
+    return;
+  }
+  buffer->state = LOG_BUF_FILLING;
+  buffer->records[buffer->count++] = *sample;
+  if (buffer->count == IMU2_BUFFER_RECORDS) {
+    buffer->state = LOG_BUF_READY;
+    imu2_fill_index ^= 1U;
+  }
 }
 
 void logger_push_flight(const IMURecord *record) {
@@ -334,6 +422,8 @@ void logger_finish(void) {
 
   if (flight[fill_index].state == LOG_BUF_FILLING)
     flight[fill_index].state = LOG_BUF_READY;
+  if (imu2_flight[imu2_fill_index].state == LOG_BUF_FILLING)
+    imu2_flight[imu2_fill_index].state = LOG_BUF_READY;
   finishing = true;
 }
 
@@ -411,18 +501,43 @@ void logger_poll(void) {
   if (logger_status != LOGGER_READY || !started)
     return;
 
-  FlightBuf *buffer = &flight[write_index];
   if (block_sequence == 0U) {
-    write_block(BLOCK_HEADER, 0U, ground.count);
-  } else if (ground_remaining != 0U) {
-    uint32_t count =
-        ground_remaining < BLOCK_RECORDS ? ground_remaining : BLOCK_RECORDS;
-    write_block(BLOCK_GROUND, count, 0U);
-  } else if (buffer->state == LOG_BUF_READY ||
-             buffer->state == LOG_BUF_WRITING) {
-    uint32_t remaining = buffer->count - flight_offset;
-    uint32_t count = remaining < BLOCK_RECORDS ? remaining : BLOCK_RECORDS;
-    write_block(BLOCK_FLIGHT, count, 0U);
+    write_block(BLOCK_HEADER, imu2_ground_total, ground.count);
+    return;
+  }
+
+  /* Each IMU's ground data is written before its flight data. When both
+   * IMUs have a block waiting they take turns, so neither starves. */
+  FlightBuf *buffer = &flight[write_index];
+  bool imu1_work = ground_remaining != 0U ||
+                   buffer->state == LOG_BUF_READY ||
+                   buffer->state == LOG_BUF_WRITING;
+  Imu2FlightBuf *buffer2 = &imu2_flight[imu2_write_index];
+  bool imu2_work = imu2_ground_remaining != 0U ||
+                   buffer2->state == LOG_BUF_READY ||
+                   buffer2->state == LOG_BUF_WRITING;
+
+  if (imu2_work && (!imu1_work || prefer_imu2)) {
+    prefer_imu2 = false;
+    if (imu2_ground_remaining != 0U) {
+      uint32_t count = imu2_ground_remaining < IMU2_BUFFER_RECORDS
+                           ? imu2_ground_remaining
+                           : IMU2_BUFFER_RECORDS;
+      write_block(BLOCK_IMU2_GROUND, count, 0U);
+    } else {
+      write_block(BLOCK_IMU2_FLIGHT, buffer2->count, 0U);
+    }
+  } else if (imu1_work) {
+    prefer_imu2 = true;
+    if (ground_remaining != 0U) {
+      uint32_t count =
+          ground_remaining < BLOCK_RECORDS ? ground_remaining : BLOCK_RECORDS;
+      write_block(BLOCK_GROUND, count, 0U);
+    } else {
+      uint32_t remaining = buffer->count - flight_offset;
+      uint32_t count = remaining < BLOCK_RECORDS ? remaining : BLOCK_RECORDS;
+      write_block(BLOCK_FLIGHT, count, 0U);
+    }
   } else if (finishing) {
     write_block(BLOCK_FOOTER, records_written, dropped_records);
   }

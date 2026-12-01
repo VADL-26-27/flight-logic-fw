@@ -14,12 +14,19 @@ LOG_START = 0x1000
 LOG_SECTORS = (32 * 1024 * 1024 - LOG_START) // SECTOR_SIZE
 HEADER = struct.Struct("<4s5I")
 RECORD = struct.Struct("<I10fI")
+IMU2_RECORD = struct.Struct("<I3h")  # timestamp_ms + raw X/Y/Z (little-endian int16)
 CRC = struct.Struct("<I")
 FIELDS = (
     "timestamp_ms", "yaw", "pitch", "roll", "ax", "ay", "az", "pressure",
     "altitude", "velocity", "acceleration", "flight_state", "phase",
 )
 STATES = ("STANDBY", "LAUNCH", "DESCENT", "DEPLOYMENT", "LANDED")
+
+# IMU #2 (H3LIS331DL, +/-100 g): 12-bit left-justified, 49 mg per count.
+IMU2_FIELDS = ("timestamp_ms", "x_raw", "y_raw", "z_raw", "ax_g", "ay_g", "az_g", "phase")
+IMU2_G_PER_COUNT = 0.049
+IMU2_PRELAUNCH_MAX = 800
+IMU2_BLOCK_MAX = 400
 
 
 def receive_dump(port, output):
@@ -54,16 +61,20 @@ def receive_dump(port, output):
         sectors += 1
 
 
-def parse_dump(source, output):
-    """Write the valid prefix to CSV and return (records, dropped).
+def parse_dump(source, output, imu2_output):
+    """Write the valid prefix to CSV and return (records, dropped, imu2_records).
 
+    IMU #1 rows go to output, IMU #2 rows to imu2_output.
     A missing or invalid footer raises ValueError after writing that prefix.
     """
     writer = csv.writer(output)
     writer.writerow(FIELDS)
+    imu2_writer = csv.writer(imu2_output)
+    imu2_writer.writerow(IMU2_FIELDS)
     sequence = ground_records = total_records = 0
-    expected_ground = None
-    seen_flight = False
+    imu2_ground_records = imu2_records = 0
+    expected_ground = expected_imu2_ground = None
+    seen_flight = seen_imu2_flight = False
 
     while sector := source.read(SECTOR_SIZE):
         if len(sector) != SECTOR_SIZE:
@@ -73,25 +84,52 @@ def parse_dump(source, output):
         magic, kind, flight_id, index, count, info = HEADER.unpack_from(sector)
         if magic != b"LOG1" or flight_id != LOG_START or index != sequence:
             raise ValueError(f"invalid header or sequence in sector {sequence}")
-        if kind not in (1, 2, 3, 4) or (sequence == 0) != (kind == 1):
+        if kind not in (1, 2, 3, 4, 5, 6) or (sequence == 0) != (kind == 1):
             raise ValueError(f"unexpected block type in sector {sequence}")
 
         data_block = kind in (2, 3)
+        imu2_block = kind in (5, 6)
         if data_block and not 1 <= count <= 80:
             raise ValueError(f"invalid record count in sector {sequence}")
-        payload_end = HEADER.size + (count * RECORD.size if data_block else 0)
+        if imu2_block and not 1 <= count <= IMU2_BLOCK_MAX:
+            raise ValueError(f"invalid IMU #2 record count in sector {sequence}")
+        record_size = RECORD.size if data_block else IMU2_RECORD.size if imu2_block else 0
+        payload_end = HEADER.size + count * record_size
         expected_crc, = CRC.unpack_from(sector, payload_end)
         if zlib.crc32(sector[:payload_end]) != expected_crc:
             raise ValueError(f"CRC mismatch in sector {sequence}")
 
         if kind == 1:
-            if count != 0 or info > 3000:
+            # count = IMU #2 pre-launch samples (0 in logs from before IMU #2).
+            if count > IMU2_PRELAUNCH_MAX or info > 3000:
                 raise ValueError("invalid prelaunch record count")
             expected_ground = info
+            expected_imu2_ground = count
         elif kind == 4:
             if count != total_records or ground_records != expected_ground:
                 raise ValueError("footer record count does not match the log")
-            return total_records, info
+            if imu2_ground_records != expected_imu2_ground:
+                raise ValueError("IMU #2 prelaunch count does not match the header")
+            return total_records, info, imu2_records
+        elif imu2_block:
+            if kind == 5:
+                if seen_imu2_flight or imu2_ground_records + count > expected_imu2_ground:
+                    raise ValueError(f"unexpected IMU #2 ground records in sector {sequence}")
+                imu2_ground_records += count
+            else:
+                if imu2_ground_records != expected_imu2_ground:
+                    raise ValueError("IMU #2 flight data starts before all ground records")
+                seen_imu2_flight = True
+            phase = "ground" if kind == 5 else "flight"
+            for timestamp, x, y, z in IMU2_RECORD.iter_unpack(sector[HEADER.size:payload_end]):
+                imu2_writer.writerow((
+                    timestamp, x, y, z,
+                    round((x >> 4) * IMU2_G_PER_COUNT, 3),
+                    round((y >> 4) * IMU2_G_PER_COUNT, 3),
+                    round((z >> 4) * IMU2_G_PER_COUNT, 3),
+                    phase,
+                ))
+            imu2_records += count
         else:
             if kind == 2:
                 if seen_flight or ground_records + count > expected_ground:
@@ -122,7 +160,8 @@ def main():
     download.add_argument("--baud", type=int, choices=(1000000, 500000), default=1000000)
     parse = commands.add_parser("parse", help="decode and verify a saved dump")
     parse.add_argument("input", type=Path)
-    parse.add_argument("output", type=Path, help="new .csv output file")
+    parse.add_argument("output", type=Path,
+                       help="new .csv output file; IMU #2 goes to <name>_imu2.csv")
     args = parser.parse_args()
 
     try:
@@ -136,11 +175,13 @@ def main():
                     sectors = receive_dump(port, output)
             print(f"Saved {sectors} sectors to {args.output}. Run parse to verify the log.")
         else:
+            imu2_path = args.output.with_name(f"{args.output.stem}_imu2{args.output.suffix}")
             with args.input.open("rb") as source, args.output.open(
                 "x", encoding="utf-8", newline=""
-            ) as output:
-                count, dropped = parse_dump(source, output)
+            ) as output, imu2_path.open("x", encoding="utf-8", newline="") as imu2_output:
+                count, dropped, imu2_count = parse_dump(source, output, imu2_output)
             print(f"Verified {count} records. Firmware reports {dropped} dropped.")
+            print(f"Verified {imu2_count} IMU #2 samples in {imu2_path}.")
     except (OSError, ValueError) as error:
         print(f"{error}. Any output already written was preserved.", file=sys.stderr)
         return 1

@@ -1,20 +1,62 @@
 #include "spi.h"
 
-static void clear_dma_flags(spi_t *port, uint32_t mask) {
-  port->dma->LIFCR = mask;
+/* ---- DMA stream helpers ---------------------------------------------------
+ * Each DMA controller has 8 streams. Their interrupt flags live in LISR/LIFCR
+ * (streams 0-3) or HISR/HIFCR (streams 4-7), 6 bits per stream at bit offsets
+ * 0, 6, 16, 22. The helpers below return/clear one stream's flags normalized
+ * to the stream-0 positions, so callers can test them with DMA_LISR_xxIF0.
+ */
+#define DMA_STREAM_FLAGS                                                       \
+  (DMA_LISR_FEIF0 | DMA_LISR_DMEIF0 | DMA_LISR_TEIF0 | DMA_LISR_HTIF0 |        \
+   DMA_LISR_TCIF0)
+
+/* Stream number 0-7, from the stream's address inside its controller. */
+static uint32_t dma_stream_number(const spi_t *port,
+                                  const DMA_Stream_TypeDef *stream) {
+  return ((uint32_t)stream - (uint32_t)port->dma - 0x10U) / 0x18U;
 }
 
-void spi1_enable_clock() {
-  RCC->APB2ENR |= RCC_APB2ENR_SPI1EN;
-  RCC->APB2LPENR |= RCC_APB2LPENR_SPI1LPEN;
-  (void)RCC->APB2ENR;
-  (void)RCC->APB2LPENR;
+static uint32_t dma_flag_shift(uint32_t stream_number) {
+  static const uint8_t shift[4] = {0U, 6U, 16U, 22U};
+  return shift[stream_number & 3U];
+}
+
+static void clear_dma_flags(spi_t *port, const DMA_Stream_TypeDef *stream) {
+  uint32_t n = dma_stream_number(port, stream);
+  uint32_t mask = DMA_STREAM_FLAGS << dma_flag_shift(n);
+  if (n < 4U)
+    port->dma->LIFCR = mask;
+  else
+    port->dma->HIFCR = mask;
+}
+
+static uint32_t read_dma_flags(const spi_t *port,
+                               const DMA_Stream_TypeDef *stream) {
+  uint32_t n = dma_stream_number(port, stream);
+  uint32_t status = n < 4U ? port->dma->LISR : port->dma->HISR;
+  return (status >> dma_flag_shift(n)) & DMA_STREAM_FLAGS;
+}
+
+static void clear_all_dma_flags(spi_t *port) {
+  clear_dma_flags(port, port->tx_dma);
+  clear_dma_flags(port, port->rx_dma);
+}
+
+/* CR1 for master mode with software NSS, plus this port's mode/baud bits. */
+static uint32_t spi_master_cr1(const spi_t *port) {
+  return (port->cr1 & ~(SPI_CR1_MSTR | SPI_CR1_SSM | SPI_CR1_SSI | SPI_CR1_SPE)) |
+         SPI_CR1_MSTR | SPI_CR1_SSM | SPI_CR1_SSI;
 }
 
 static void spi_dma_init(spi_t *port) {
-  // Enable DMA2 Clock
-  RCC->AHB1ENR |= RCC_AHB1ENR_DMA2EN;
-  RCC->AHB1LPENR |= RCC_AHB1LPENR_DMA2LPEN;
+  // Enable the clock for this port's DMA controller.
+  if (port->dma == DMA1) {
+    RCC->AHB1ENR |= RCC_AHB1ENR_DMA1EN;
+    RCC->AHB1LPENR |= RCC_AHB1LPENR_DMA1LPEN;
+  } else {
+    RCC->AHB1ENR |= RCC_AHB1ENR_DMA2EN;
+    RCC->AHB1LPENR |= RCC_AHB1LPENR_DMA2LPEN;
+  }
 
   (void)RCC->AHB1ENR;
   (void)RCC->AHB1LPENR;
@@ -28,15 +70,19 @@ static void spi_dma_init(spi_t *port) {
   while (port->tx_dma->CR & DMA_SxCR_EN) {
   }
 
-  // Channel 3; byte-size transfers; normal mode
+  // This port's request channel; byte-size transfers; normal mode
   // Periphreal increment disabled
-  // Implied DIR = 00 (periphreal to memory)
-  port->rx_dma->CR = (3U << DMA_SxCR_CHSEL_Pos) | DMA_SxCR_MINC |
-                     DMA_SxCR_TCIE | DMA_SxCR_TEIE | DMA_SxCR_DMEIE;
+  // RX: implied DIR = 00 (periphreal to memory); TX: DIR = 01
+  port->rx_dma->CR =
+      (((uint32_t)port->rx_dma_channel << DMA_SxCR_CHSEL_Pos) &
+       DMA_SxCR_CHSEL_Msk) |
+      DMA_SxCR_MINC | DMA_SxCR_TCIE | DMA_SxCR_TEIE | DMA_SxCR_DMEIE;
 
-  port->tx_dma->CR = (3U << DMA_SxCR_CHSEL_Pos) | DMA_SxCR_MINC |
-                     DMA_SxCR_TCIE | DMA_SxCR_TEIE | DMA_SxCR_DMEIE |
-                     DMA_SxCR_DIR_0;
+  port->tx_dma->CR =
+      (((uint32_t)port->tx_dma_channel << DMA_SxCR_CHSEL_Pos) &
+       DMA_SxCR_CHSEL_Msk) |
+      DMA_SxCR_MINC | DMA_SxCR_TCIE | DMA_SxCR_TEIE | DMA_SxCR_DMEIE |
+      DMA_SxCR_DIR_0;
 
   // Direct mode: FIFO disabled.
   port->rx_dma->FCR = 0;
@@ -46,8 +92,8 @@ static void spi_dma_init(spi_t *port) {
   port->rx_dma->PAR = (uint32_t)&port->regs->DR;
   port->tx_dma->PAR = (uint32_t)&port->regs->DR;
 
-  // Clear pending DMA interrupt flags for Streams 0 and 3.
-  clear_dma_flags(port, SPI_TX_DMA_CLEAR_FLAGS | SPI_RX_DMA_CLEAR_FLAGS);
+  // Clear pending DMA interrupt flags for this port's two streams.
+  clear_all_dma_flags(port);
 
   NVIC_SetPriority(port->irqn, 6U);
   NVIC_SetPriority(port->rx_dma_irqn, 6U);
@@ -64,13 +110,13 @@ void spi_init(spi_t *port) {
   port->enable_clock();
   port->init_gpio();
 
-  // Mode 0, MSB-first bit order, 8-bit frames.
+  // MSB-first bit order, 8-bit frames.
   port->regs->CR1 = 0;
   port->regs->CR2 = 0;
   port->regs->I2SCFGR = 0; // Selects SPI rather than I2S
 
-  // Configure Baud Rate for divisor to be /2
-  port->regs->CR1 |= SPI_CR1_MSTR | SPI_CR1_SSM | SPI_CR1_SSI;
+  // Master, software NSS, plus this port's clock mode and baud rate (port->cr1).
+  port->regs->CR1 = spi_master_cr1(port);
 
   spi_dma_init(port);
 
@@ -130,7 +176,7 @@ bool spi_transfer_dma(spi_t *port, const uint8_t *tx, uint8_t *rx,
   }
 
   // Clear old flags
-  clear_dma_flags(port, SPI_TX_DMA_CLEAR_FLAGS | SPI_RX_DMA_CLEAR_FLAGS);
+  clear_all_dma_flags(port);
 
   port->busy = true;
   port->tx_dma_done = false;
@@ -158,16 +204,12 @@ void spi_handle_irq(spi_t *port) {
   }
 }
 
-void spi1_reset_periphreal(spi_t *port) {
-  RCC->APB2RSTR |= RCC_APB2RSTR_SPI1RST;
-  (void)RCC->APB2RSTR;
-
-  RCC->APB2RSTR &= ~RCC_APB2RSTR_SPI1RST;
-  (void)RCC->APB2RSTR;
+/* Reapply this port's configuration after its RCC reset (leaves SPE clear).
+ * Called by each board's reset_periphreal() after pulsing the RCC reset bit. */
+void spi_reconfigure(spi_t *port) {
   port->regs->I2SCFGR = 0;
   port->regs->CR2 = 0;
-
-  port->regs->CR1 = SPI_CR1_MSTR | SPI_CR1_SSM | SPI_CR1_SSI;
+  port->regs->CR1 = spi_master_cr1(port);
 }
 
 bool spi_recover(spi_t *port) {
@@ -207,9 +249,11 @@ bool spi_recover(spi_t *port) {
   if (spi_timed_out) {
     // Fallback: reset/configure SPI, leaving SPE cleared.
     port->reset_periphreal(port);
-    GPIOA->BSRR = (1U << 4);
+    if (port->cs_high != NULL)
+      port->cs_high();
   } else {
-    GPIOA->BSRR = (1U << 4);
+    if (port->cs_high != NULL)
+      port->cs_high();
 
     /*
      * OVR: read DR, then SR.
@@ -228,8 +272,8 @@ bool spi_recover(spi_t *port) {
                       SPI_CR1_SSM | SPI_CR1_SSI;
   }
 
-  // DMA2 Stream 0 RX and Stream 3 TX.
-  clear_dma_flags(port, SPI_TX_DMA_CLEAR_FLAGS | SPI_RX_DMA_CLEAR_FLAGS);
+  // This port's TX and RX streams.
+  clear_all_dma_flags(port);
 
   NVIC_ClearPendingIRQ(port->rx_dma_irqn);
   NVIC_ClearPendingIRQ(port->tx_dma_irqn);
@@ -254,16 +298,16 @@ bool spi_recover(spi_t *port) {
 }
 
 void spi_handle_tx_dma_irq(spi_t *port) {
-  uint32_t status = port->dma->LISR;
+  uint32_t status = read_dma_flags(port, port->tx_dma);
 
-  clear_dma_flags(port, SPI_TX_DMA_CLEAR_FLAGS);
+  clear_dma_flags(port, port->tx_dma);
 
-  if (status & (DMA_LISR_DMEIF3 | DMA_LISR_TEIF3)) {
+  if (status & (DMA_LISR_DMEIF0 | DMA_LISR_TEIF0)) {
     // Disable error interupts and TX/RX DMA
     port->regs->CR2 &= ~(SPI_CR2_TXDMAEN | SPI_CR2_RXDMAEN | SPI_CR2_ERRIE);
     port->error = true;
     port->result = SPI_RESULT_FAILED;
-  } else if (status & (DMA_LISR_TCIF3)) {
+  } else if (status & DMA_LISR_TCIF0) {
     // Disable TX DMA requests
     port->regs->CR2 &= ~SPI_CR2_TXDMAEN;
     port->tx_dma_done = true;
@@ -271,16 +315,16 @@ void spi_handle_tx_dma_irq(spi_t *port) {
 }
 
 void spi_handle_rx_dma_irq(spi_t *port) {
-  uint32_t status = port->dma->LISR;
+  uint32_t status = read_dma_flags(port, port->rx_dma);
 
-  clear_dma_flags(port, SPI_RX_DMA_CLEAR_FLAGS);
+  clear_dma_flags(port, port->rx_dma);
 
   if (status & (DMA_LISR_DMEIF0 | DMA_LISR_TEIF0)) {
     // Disable error interupts and TX/RX DMA
     port->regs->CR2 &= ~(SPI_CR2_TXDMAEN | SPI_CR2_RXDMAEN | SPI_CR2_ERRIE);
     port->error = true;
     port->result = SPI_RESULT_FAILED;
-  } else if (status & (DMA_LISR_TCIF0)) {
+  } else if (status & DMA_LISR_TCIF0) {
     // Disable RX DMA requests
     port->regs->CR2 &= ~SPI_CR2_RXDMAEN;
     port->rx_dma_done = true;
