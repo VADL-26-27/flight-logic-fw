@@ -28,4 +28,6 @@ make all
 
 if "$DO_FLASH"; then
     st-flash --reset write build/firmware.bin 0x08000000
+    sleep 0.2
+    st-flash reset
 fi
