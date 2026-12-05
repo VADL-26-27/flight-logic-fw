@@ -137,13 +137,13 @@ int main(void) {
 
   hardwareInit();
   board_usart_init();
-  board_spi_init();
+  // board_spi_init();
 
-  usart_write(&uart1, (const uint8_t *)imu_command, sizeof(imu_command) - 1U);
-  delay_ms(500U);
-  last_imu_command_ms = now_ms();
+  // // usart_write(&uart1, (const uint8_t *)imu_command, sizeof(imu_command) - 1U);
+  // // delay_ms(500U);
+  // // last_imu_command_ms = now_ms();
 
-  logger_init(&flash);
+  // logger_init(&flash);
 
   while (1) {
     if ((deployed) && (now_ms() - deployed_time >= LATCH_HOLD_TIME)) {
@@ -153,18 +153,18 @@ int main(void) {
     }
 
     oscillate_led(oscillate);
-    spi_poll(&spi1);
-    flash_poll(&flash);
+    // spi_poll(&spi1);
+    // flash_poll(&flash);
 
-    if (dump_active) {
-      poll_dump();
-      continue;
-    }
+    // if (dump_active) {
+    //   poll_dump();
+    //   continue;
+    // }
 
     while (1) {
       // Search for the packet header.
       if (!synced) {
-        if (!usart_read(&uart1, &imu_packet[0], 1U)) {
+        if (!usart_read(&uart2, &imu_packet[0], 1U)) {
           break; // No more bytes available.
         }
 
@@ -176,7 +176,7 @@ int main(void) {
       }
 
       // Read the remaining packet once all its bytes are available.
-      if (!usart_read(&uart1, &imu_packet[1], PACKET_SIZE - 1U)) {
+      if (!usart_read(&uart2, &imu_packet[1], PACKET_SIZE - 1U)) {
         break; // Preserve synced until more bytes arrive.
       }
 
@@ -200,30 +200,30 @@ int main(void) {
         };
         parsePacket(imu_packet, &record.rawPacket);
 
-        if (previous == STANDBY && current_flight_state == LAUNCH)
-          logger_start();
+        // if (previous == STANDBY && current_flight_state == LAUNCH)
+        //   logger_start();
 
-        if (current_flight_state == STANDBY) {
-          logger_push_ground(&record);
-        } else if (previous != LANDED) {
-          logger_push_flight(&record);
-          if (current_flight_state == LANDED)
-            logger_finish();
-        }
+        // if (current_flight_state == STANDBY) {
+        //   logger_push_ground(&record);
+        // } else if (previous != LANDED) {
+        //   logger_push_flight(&record);
+        //   if (current_flight_state == LANDED)
+        //     logger_finish();
+        // }
       }
     }
 
-    poll_log_commands();
-    if (dump_active)
-      continue;
-    logger_poll();
-    uint32_t now = now_ms();
+    // poll_log_commands();
+    // if (dump_active)
+    //   continue;
+    // logger_poll();
+    // uint32_t now = now_ms();
 
-    if (!imu_started && (uint32_t)(now - last_imu_command_ms) >= 1000U) {
-      if (usart_write(&uart1, (const uint8_t *)imu_command,
-                      sizeof(imu_command) - 1U)) {
-        last_imu_command_ms = now;
-      }
-    }
+    // if (!imu_started && (uint32_t)(now - last_imu_command_ms) >= 1000U) {
+    //   if (usart_write(&uart1, (const uint8_t *)imu_command,
+    //                   sizeof(imu_command) - 1U)) {
+    //     last_imu_command_ms = now;
+    //   }
+    // }
   }
 }
