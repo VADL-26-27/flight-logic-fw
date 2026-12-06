@@ -125,6 +125,9 @@ static void poll_log_commands(void) {
         reply = "\r\nLOG DUMP REFUSED\r\n";
       }
     }
+    else if (!overflow && length == 7U && memcmp(command, "VERSION", 7U) == 0) {
+      reply = "Subscale v1.0 Flight Ready\r\n";
+    }
     length = 0;
     overflow = false;
     if (reply != NULL || dump_active)
