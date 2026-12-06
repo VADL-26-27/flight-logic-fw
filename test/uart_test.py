@@ -1,4 +1,4 @@
-PORT = "COM14"
+PORT = "/dev/cu.usbmodem11203"
 BAUD = 1000000
 PACKET_SIZE = 36
 HEADER = bytes.fromhex("fa 05 08 01 20 00")
