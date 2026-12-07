@@ -4,9 +4,9 @@
 #include "hardware.h"
 #include "timer.h"
 
-#define LAUNCH_ACCEL_THRESH 3.0f          /* G */
+#define LAUNCH_ACCEL_THRESH 0.5f          /* G */
 #define LAUNCH_TIME_THRESH 100u           /* ms */
-#define DESCENT_ALTITUDE_THRESH 200.0f    /* ft */
+#define DESCENT_ALTITUDE_THRESH 10.0f    /* ft */
 #define DESCENT_TIME_THRESH 100u          /* ms */
 #define DEPLOYMENT_TIME_THRESH 100u       /* ms */
 #define LANDED_VELOCITY_THRESH 2.0f       /* ft/s */
@@ -84,7 +84,8 @@ void FlightState_Update(State *current_flight_state, float altitude,
       if (now_ms() - descent_start_time >= DESCENT_TIME_THRESH) {
         descent_time = now_ms() - descent_start_time;
         *current_flight_state = DESCENT;
-        // GPIOA->BSRR = (1U << 16); // PA0 low = LED on (active-low)
+        //GPIOA->BSRR = (1U << 16); // PA0 low = LED on (active-low)
+        //oscillate = 0;
         timer = 0;
       }
 

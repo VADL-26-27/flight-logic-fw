@@ -4,7 +4,7 @@
 #include "latch.h"
 typedef enum { STANDBY, LAUNCH, DESCENT, DEPLOYMENT, LANDED } State;
 
-#define DEPLOYMENT_ALTITUDE_THRESH 100.0f /* ft above ground */
+#define DEPLOYMENT_ALTITUDE_THRESH 20.0f /* ft above ground */
 
 void FlightState_Update(State *current_flight_state, float altitude,
                         float velocity, float accel, float maxAltitude);

@@ -25,8 +25,8 @@
 #define BKP_MAX_ALT_FT RTC->BKP3R
 #define BKP_VELOCITY_FT RTC->BKP4R
 
-#define RESUME_MIN_AGL_FT 100.0f
-#define RESUME_LANDED_AGL_FT 100.0f /* DEPLOYMENT below this -> LANDED. */
+#define RESUME_MIN_AGL_FT 10.0f
+#define RESUME_LANDED_AGL_FT 30.0f /* DEPLOYMENT below this -> LANDED. */
 #define RESUME_BOOST_ACCEL_G 3.0f   /* Live accel proving we are in boost. */
 #define RESUME_IMU_TIMEOUT_MS 3000U
 #define LOGGER_BOOT_TIMEOUT_MS 1000U
