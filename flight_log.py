@@ -53,6 +53,8 @@ def receive_dump(port, output):
             raise ValueError(f"serial timeout in sector {sectors}")
         output.write(data)
         sectors += 1
+        if sectors % 16 == 0:
+            print(f"\r     ... {sectors} sectors", end="", flush=True)
 
 
 def parse_dump(source, output):
@@ -141,8 +143,11 @@ def wait_for_status(port, wanted, timeout):
     while status in ("LOG CHECKING", "LOG CLEARING") and status != wanted:
         if time.monotonic() > deadline:
             raise ValueError(f"timed out waiting for the board ({status})")
+        print(".", end="", flush=True)  # still working: show it is not hung
         time.sleep(1)
         status = log_command(port, "LOG STATUS")
+    if status != "LOG CHECKING":
+        print()
     return status
 
 
@@ -163,7 +168,7 @@ def preflight(port, backup_dir, force):
         print(f"2/4  Saving the old log to {raw} ...")
         with raw.open("xb") as output:
             sectors = receive_dump(port, output)
-        print(f"     Saved {sectors} sectors. Verifying ...")
+        print(f"\r     Saved {sectors} sectors.            \n     Verifying ...")
         time.sleep(0.5)
         try:
             with raw.open("rb") as source, table.open("x", encoding="utf-8", newline="") as output:
