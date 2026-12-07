@@ -23,7 +23,7 @@ FIELDS = (
 STATES = ("STANDBY", "LAUNCH", "DESCENT", "DEPLOYMENT", "LANDED")
 
 # IMU #2 (H3LIS331DL, +/-100 g): 12-bit left-justified, 49 mg per count.
-IMU2_FIELDS = ("timestamp_ms", "x_raw", "y_raw", "z_raw", "ax_g", "ay_g", "az_g", "phase")
+IMU2_FIELDS = ("timestamp_ms", "x_count", "y_count", "z_count", "ax_g", "ay_g", "az_g", "Flight Phase")
 IMU2_G_PER_COUNT = 0.049
 IMU2_PRELAUNCH_MAX = 800
 IMU2_BLOCK_MAX = 400
@@ -151,6 +151,44 @@ def parse_dump(source, output, imu2_output):
     raise ValueError(f"no valid completion footer; recovered {total_records} records")
 
 
+def run_analyze(args, parser):
+    """One step after recovery: latest.bin -> latest.csv + latest_imu2.csv -> plots.
+
+    Every file is overwritten each run; rename the ones you want to keep.
+    """
+    out = args.dir
+    raw, csv1, csv2 = out / "latest.bin", out / "latest.csv", out / "latest_imu2.csv"
+    if args.port:
+        try:
+            import serial
+        except ImportError:
+            parser.error("download requires pyserial (python -m pip install pyserial)")
+        with serial.Serial(args.port, args.baud, timeout=1.5, write_timeout=2) as port:
+            with raw.open("wb") as output:
+                sectors = receive_dump(port, output)
+        print(f"Downloaded {sectors} sectors to {raw}.")
+    elif not raw.exists():
+        parser.error(f"no port given and {raw} does not exist")
+
+    with raw.open("rb") as source, csv1.open("w", encoding="utf-8", newline="") as o1, \
+            csv2.open("w", encoding="utf-8", newline="") as o2:
+        count, dropped, imu2_count = parse_dump(source, o1, o2)
+    print(f"Verified {count} IMU #1 records ({dropped} dropped) -> {csv1}")
+    print(f"Verified {imu2_count} IMU #2 samples -> {csv2}")
+
+    import pandas as pd
+    import plot_flight
+    d1, d2 = pd.read_csv(csv1), pd.read_csv(csv2)
+    plot_flight.plot_flight(d1, "Latest flight telemetry (IMU 1)", out / "latest.png")
+    print(f"Wrote {out / 'latest.png'}")
+    if d2.empty:
+        print("IMU #2 log is empty; skipping comparison plot.")
+    else:
+        plot_flight.plot_comparison(d1, d2, "Latest flight: IMU 1 vs IMU 2", out / "latest_compare.png")
+        print(f"Wrote {out / 'latest_compare.png'}")
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -162,9 +200,16 @@ def main():
     parse.add_argument("input", type=Path)
     parse.add_argument("output", type=Path,
                        help="new .csv output file; IMU #2 goes to <name>_imu2.csv")
+    analyze = commands.add_parser(
+        "analyze", help="download (or reuse) the dump, rewrite the fixed CSVs and plots")
+    analyze.add_argument("port", nargs="?", help="serial port; omit to reuse the existing latest.bin")
+    analyze.add_argument("--baud", type=int, choices=(1000000, 500000), default=1000000)
+    analyze.add_argument("--dir", type=Path, default=Path("."), help="where latest.* are written")
     args = parser.parse_args()
 
     try:
+        if args.command == "analyze":
+            return run_analyze(args, parser)
         if args.command == "download":
             try:
                 import serial

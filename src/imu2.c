@@ -40,6 +40,8 @@
 
 /* Boot-only blocking transfer (the port is otherwise idle at init). */
 static bool transfer_blocking(imu2_t *dev, uint32_t len) {
+  if (!spi_idle(dev->spi))
+    return false;
   dev->cs_low();
   if (!spi_transfer_dma(dev->spi, dev->tx, dev->rx, len)) {
     dev->cs_high();
@@ -130,12 +132,14 @@ void imu2_poll(imu2_t *dev) {
   if (dev->stage == IMU2_IDLE) {
     if ((uint32_t)(now - dev->last_read_ms) < READ_PERIOD_MS)
       return;
+    if (!spi_idle(dev->spi))
+      return; /* Shared bus in use by the flash: retry next pass. */
     /* One burst: STATUS_REG then OUT_X_L..OUT_Z_H. */
     memset(dev->tx, 0, sizeof(dev->tx));
     dev->tx[0] = SPI_READ | SPI_AUTO_INC | REG_STATUS;
     dev->cs_low();
     if (!spi_transfer_dma(dev->spi, dev->tx, dev->rx, sizeof(dev->tx))) {
-      dev->cs_high(); /* Port busy or recovering: retry next pass. */
+      dev->cs_high(); /* Refused: retry next pass. */
       return;
     }
     dev->last_read_ms = now;

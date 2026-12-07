@@ -47,9 +47,9 @@ static void oscillate_led(uint8_t osc) {
     green = !green;
 
     if (green) {
-      GPIOA->BSRR = (1U << 16); // PA0 low = LED on
+      GPIOA->BSRR = (1U << 17); // PA low = LED on
     } else {
-      GPIOA->BSRR = (1U << 0); // PA0 high = LED off
+      GPIOA->BSRR = (1U << 1); // PA1 high = LED off
     }
 
     last_time = now;
@@ -81,6 +81,52 @@ static void poll_dump(void) {
   dump_active = false;
 }
 
+/* LOG STATUS reply with IMU #2 appended, e.g. "LOG READY IMU2 OK 12345\r\n"
+ * (samples read so far), "LOG READY IMU2 FAIL ID=0x00\r\n" (wrong or no
+ * WHO_AM_I answer; expect 0x32) or "... IMU2 FAIL CONFIG" (ID right, but the
+ * configuration registers did not read back). */
+static const char *status_reply(void) {
+  static char text[64];
+  static const char hex[] = "0123456789ABCDEF";
+  const char *base = logger_status_reply();
+  uint32_t n = 0;
+
+  /* Copy the logger's reply without its trailing "\r\n". */
+  while (base[n] != '\0' && base[n] != '\r' && n < 20U) {
+    text[n] = base[n];
+    ++n;
+  }
+
+  const char *suffix;
+  if (imu2.ready)
+    suffix = " IMU2 OK ";
+  else if (imu2.who_am_i == 0x32U)
+    suffix = " IMU2 FAIL CONFIG";
+  else
+    suffix = " IMU2 FAIL ID=0x";
+  for (const char *s = suffix; *s != '\0'; ++s)
+    text[n++] = *s;
+
+  if (imu2.ready) {
+    char digits[10];
+    uint32_t count = 0, value = imu2.samples;
+    do {
+      digits[count++] = (char)('0' + value % 10U);
+      value /= 10U;
+    } while (value != 0U);
+    while (count != 0U)
+      text[n++] = digits[--count];
+  } else if (imu2.who_am_i != 0x32U) {
+    text[n++] = hex[imu2.who_am_i >> 4];
+    text[n++] = hex[imu2.who_am_i & 0x0FU];
+  }
+
+  text[n++] = '\r';
+  text[n++] = '\n';
+  text[n] = '\0';
+  return text;
+}
+
 static void poll_log_commands(void) {
   static char command[16];
   static uint32_t length;
@@ -110,7 +156,7 @@ static void poll_log_commands(void) {
     bool on_ground =
         current_flight_state == STANDBY || current_flight_state == LANDED;
     if (!overflow && length == 10U && memcmp(command, "LOG STATUS", 10U) == 0) {
-      reply = logger_status_reply();
+      reply = status_reply();
     } else if (!overflow && length == 9U &&
                memcmp(command, "LOG CLEAR", 9U) == 0) {
       reply = on_ground && logger_request_clear() ? "LOG CLEARING\r\n"
@@ -143,7 +189,9 @@ int main(void) {
   delay_ms(500U);
   last_imu_command_ms = now_ms();
 
-  (void)imu2_init(&imu2); /* H3LIS331DL on SPI2; imu2.ready shows the result */
+  /* H3LIS331DL on the shared SPI1 bus; imu2.ready shows the result. Runs
+   * before logger_init() so the bus is still idle. */
+  (void)imu2_init(&imu2);
   logger_init(&flash);
 
   while (1) {
@@ -156,8 +204,7 @@ int main(void) {
     oscillate_led(oscillate);
     spi_poll(&spi1);
     flash_poll(&flash);
-    spi_poll(&spi2);
-    imu2_poll(&imu2); /* Queues raw samples; logged below. */
+    imu2_poll(&imu2); /* Same bus as the flash; queues raw samples. */
 
     if (dump_active) {
       poll_dump();

@@ -4,7 +4,3 @@
 void SPI1_IRQHandler(void) { spi_handle_irq(&spi1); }
 void DMA2_Stream3_IRQHandler(void) { spi_handle_tx_dma_irq(&spi1); }
 void DMA2_Stream0_IRQHandler(void) { spi_handle_rx_dma_irq(&spi1); }
-
-void SPI2_IRQHandler(void) { spi_handle_irq(&spi2); }
-void DMA1_Stream4_IRQHandler(void) { spi_handle_tx_dma_irq(&spi2); }
-void DMA1_Stream3_IRQHandler(void) { spi_handle_rx_dma_irq(&spi2); }

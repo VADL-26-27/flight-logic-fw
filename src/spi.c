@@ -367,6 +367,11 @@ void spi_poll(spi_t *port) {
   __set_PRIMASK(saved);
 }
 
+bool spi_idle(const spi_t *port) {
+  return port != NULL && !port->busy && !port->error &&
+         port->result == SPI_RESULT_NONE;
+}
+
 spi_result_t spi_take_result(spi_t *port) {
   if (port == NULL)
     return SPI_RESULT_NONE;

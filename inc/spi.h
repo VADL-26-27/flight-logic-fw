@@ -62,6 +62,11 @@ void spi_init(spi_t *port);
 bool spi_transfer_dma(spi_t *port, const uint8_t *tx, uint8_t *rx,
                       uint32_t len);
 
+/* True when no transfer is running and no result is waiting to be taken.
+ * On a shared bus, a device must check this before driving its chip select
+ * low, and leave the bus alone (retry later) when it is false. */
+bool spi_idle(const spi_t *port);
+
 void spi_handle_irq(spi_t *port);
 
 void spi_handle_tx_dma_irq(spi_t *port);

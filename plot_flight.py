@@ -146,6 +146,56 @@ def plot_flight(d, title, output):
     plt.close(fig)
 
 
+def imu2_vertical(d2, launch_ms):
+    """Return IMU #2's acceleration (g) along the vertical axis vs time since launch.
+
+    The vertical axis is whichever axis reads the largest |mean| on the pad
+    (pre-launch samples, ~1 g), signed so that up is positive. The pad mean is subtracted so it
+    reads 0 at rest, like IMU 1's vertical acceleration.
+    """
+    d2 = d2.sort_values("timestamp_ms").reset_index(drop=True)
+    ground = d2[d2["Flight Phase"] == "ground"]
+    if ground.empty:
+        raise ValueError("IMU #2 has no pre-launch samples to pick the vertical axis from")
+    means = ground[["ax_g", "ay_g", "az_g"]].mean()
+    axis = means.abs().idxmax()
+    sign = 1.0 if means[axis] >= 0 else -1.0
+    return pd.DataFrame({"t": (d2.timestamp_ms - launch_ms) / 1000.0,
+                         "acceleration": sign * (d2[axis] - means[axis])}), axis
+
+
+def plot_comparison(d1, d2, title, output):
+    """IMU 1 altitude and velocity, plus vertical acceleration from both IMUs."""
+    launch = d1.loc[d1.flight_state == "LAUNCH", "timestamp_ms"]
+    if launch.empty:
+        raise ValueError("log never reaches LAUNCH, so it has no T=0 to plot against")
+    t1 = (d1.timestamp_ms - launch.iloc[0]) / 1000.0
+    v2, axis = imu2_vertical(d2, launch.iloc[0])
+
+    fig, axes = plt.subplots(3, 1, sharex=True, figsize=(12, 10),
+                             gridspec_kw={"hspace": 0.28}, facecolor=SURFACE)
+    for ax, (name, y1) in zip(axes, (("Altitude (ft, IMU 1)", d1.altitude),
+                                     ("Vertical velocity (ft/s, IMU 1)", d1.velocity),
+                                     ("Vertical acceleration (g)", d1.acceleration))):
+        ax.set_facecolor(SURFACE)
+        ax.plot(t1, y1, color=S1, lw=1.6, label="IMU 1 (filtered)")
+        ax.set_title(name, loc="left", fontsize=11, color=INK, fontweight="bold")
+        ax.grid(axis="y", color=GRID, lw=0.7)
+        for side in ("top", "right", "left"):
+            ax.spines[side].set_visible(False)
+        ax.tick_params(length=0)
+    axes[2].plot(v2.t, v2.acceleration, color=S2, lw=1.0, alpha=0.9,
+                 label=f"IMU 2 ({axis[:2]} axis, pad offset removed)")
+    axes[2].legend(loc="upper right", frameon=False)
+    axes[-1].set_xlabel("Time since launch detection (s)", color=INK2)
+    # Zoom to the log from just before launch to the end of IMU 1 data.
+    axes[-1].set_xlim(max(t1.min(), -5), t1.max())
+    fig.suptitle(title, x=0.07, ha="left", fontsize=16, fontweight="bold", color=INK)
+    fig.subplots_adjust(left=0.07, right=0.97, top=0.92, bottom=0.07)
+    fig.savefig(output, dpi=150)
+    plt.close(fig)
+
+
 def default_title(path):
     match = re.fullmatch(r"flight[ _-]?(\d+)", path.stem, re.IGNORECASE)
     return f"Flight {match[1]} telemetry" if match else f"{path.stem} telemetry"

@@ -90,6 +90,28 @@ static DumpStage dump_stage;
 static uint32_t dump_address;
 static uint32_t dump_offset;
 
+/* CRC-32 lookup table, built once by logger_init(). Kept in RAM rather than as
+ * a const table in flash, because the flash cache is not enabled and every
+ * flash read would wait 3 cycles. */
+static uint32_t crc_table[256];
+
+static void crc_table_init(void) {
+  for (uint32_t n = 0; n < 256U; ++n) {
+    uint32_t c = n;
+    for (uint32_t bit = 0; bit < 8U; ++bit)
+      c = (c >> 1) ^ ((c & 1U) ? 0xEDB88320U : 0U);
+    crc_table[n] = c;
+  }
+}
+
+/* The firmware builds at -O0. These helpers run over a whole 4 KiB block in
+ * one main-loop pass, and at -O0 that pass took about 16 ms, long enough for
+ * IMU #2 (no FIFO, 400 Hz) to overwrite about 6 samples each block. They only
+ * touch the block buffer and their arguments (no hardware or interrupt
+ * state), so optimizing them cannot change behavior, only speed. */
+#pragma GCC push_options
+#pragma GCC optimize("O2")
+
 static void put_word(uint32_t *length, uint32_t value) {
   for (uint32_t shift = 0; shift < 32U; shift += 8U)
     block[(*length)++] = (uint8_t)(value >> shift);
@@ -118,15 +140,24 @@ static void put_imu2_record(uint32_t *length, const Imu2Sample *sample) {
   *length += IMU2_RAW_BYTES;
 }
 
+/* Standard CRC-32 (same result as the bit-by-bit version and Python's
+ * zlib.crc32): one table lookup per byte instead of 8 shift/XOR steps. */
 static uint32_t block_crc(uint32_t length) {
   uint32_t crc = UINT32_MAX;
-  for (uint32_t i = 0; i < length; ++i) {
-    crc ^= block[i];
-    for (uint32_t bit = 0; bit < 8U; ++bit)
-      crc = (crc >> 1) ^ ((crc & 1U) ? 0xEDB88320U : 0U);
-  }
+  for (uint32_t i = 0; i < length; ++i)
+    crc = (crc >> 8) ^ crc_table[(crc ^ block[i]) & 0xFFU];
   return ~crc;
 }
+
+static bool sector_is_blank(void) {
+  for (uint32_t i = 0; i < sizeof(block); ++i) {
+    if (block[i] != 0xFFU)
+      return false;
+  }
+  return true;
+}
+
+#pragma GCC pop_options
 
 static void write_block(BlockKind kind, uint32_t count, uint32_t info) {
   uint32_t length = 0;
@@ -210,6 +241,7 @@ static void write_complete(void) {
 
 void logger_init(flash_t *device) {
   storage = device;
+  crc_table_init();
   logger_status = flash_probe(storage) ? LOGGER_PROBING : LOGGER_ERROR;
 }
 
@@ -274,14 +306,6 @@ static void clear_complete(void) {
   prefer_imu2 = false;
   started = finishing = false;
   logger_status = LOGGER_READY;
-}
-
-static bool sector_is_blank(void) {
-  for (uint32_t i = 0; i < sizeof(block); ++i) {
-    if (block[i] != 0xFFU)
-      return false;
-  }
-  return true;
 }
 
 bool logger_request_dump(void) {

@@ -8,11 +8,11 @@ static bool range_ok(uint32_t address, uint32_t len) {
          len <= FLASH_CAPACITY_BYTES - address;
 }
 
+/* The SPI bus is shared with IMU #2, so starting an operation only depends on
+ * the flash itself; submit() waits for the bus before each command. */
 static bool available(flash_t *flash) {
   return flash != NULL && flash->spi != NULL && flash->initialized &&
-         !flash->busy && flash->result == FLASH_RESULT_NONE &&
-         !flash->spi->busy && !flash->spi->error &&
-         flash->spi->result == SPI_RESULT_NONE;
+         !flash->busy && flash->result == FLASH_RESULT_NONE;
 }
 
 static void finish(flash_t *flash, bool success) {
@@ -54,7 +54,12 @@ static void address_command(flash_t *flash, uint8_t command, uint32_t address) {
   flash->tx_buf[4] = (uint8_t)address;
 }
 
+/* Every state that calls submit() rebuilds tx_buf, so when the shared bus is
+ * in use by the other device it is safe to return and repeat the state on the
+ * next poll. */
 static void submit(flash_t *flash, uint32_t len, flash_state_t next) {
+  if (!spi_idle(flash->spi))
+    return; /* Bus in use (IMU #2): retry next poll. */
   flash->cs_low();
   if (!spi_transfer_dma(flash->spi, flash->tx_buf, flash->rx_buf, len)) {
     flash->cs_high();
@@ -92,8 +97,7 @@ void flash_init(flash_t *flash) {
 bool flash_probe(flash_t *flash) {
   if (flash == NULL || flash->spi == NULL || flash->cs_low == NULL ||
       flash->cs_high == NULL || flash->busy ||
-      flash->result != FLASH_RESULT_NONE || flash->spi->busy ||
-      flash->spi->error || flash->spi->result != SPI_RESULT_NONE)
+      flash->result != FLASH_RESULT_NONE)
     return false;
   flash->initialized = false;
   begin(flash, FLASH_OP_PROBE, 0, 0);

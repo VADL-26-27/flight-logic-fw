@@ -1,7 +1,9 @@
 #ifndef IMU2_H_
 #define IMU2_H_
 
-/* IMU #2: ST H3LIS331DL high-g 3-axis accelerometer on SPI2 (mode 3).
+/* IMU #2: ST H3LIS331DL high-g 3-axis accelerometer on the SPI1 bus (mode 3),
+ * shared with the flash; it has its own chip select (PB12). Both drivers only
+ * drive their chip select low when spi_idle() says the bus is free.
  * Configured for normal mode, 400 Hz, X/Y/Z enabled, +/-100 g, block data
  * update. Samples are kept raw (the 6 output bytes exactly as the sensor
  * sends them) with a timestamp, for logging without any processing.
@@ -50,11 +52,12 @@ typedef struct {
 } imu2_t;
 
 /* Blocking: check WHO_AM_I and configure the sensor. Call once at boot after
- * board_spi_init(). Returns false (and leaves the driver idle) on failure. */
+ * board_spi_init() and before the flash is used (the bus must be idle).
+ * Returns false (and leaves the driver idle) on failure. */
 bool imu2_init(imu2_t *dev);
 
 /* Non-blocking: reads the sensor about every 1 ms and queues new samples.
- * Call every main loop pass, after spi_poll(&spi2). */
+ * Call every main loop pass, after spi_poll(&spi1). */
 void imu2_poll(imu2_t *dev);
 
 /* Take the oldest queued sample. Returns false if the queue is empty. */

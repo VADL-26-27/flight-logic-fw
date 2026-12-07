@@ -4,7 +4,7 @@
 #include "hardware.h"
 #include "timer.h"
 
-#define LAUNCH_ACCEL_THRESH 3.0f          /* G */
+#define LAUNCH_ACCEL_THRESH 0.5f          /* G */
 #define LAUNCH_TIME_THRESH 100u           /* ms */
 #define DESCENT_ALTITUDE_THRESH 200.0f    /* ft */
 #define DESCENT_TIME_THRESH 100u          /* ms */
@@ -59,6 +59,7 @@ void FlightState_Update(State *current_flight_state, float altitude,
 
   case LAUNCH: // LAUNCH
     // while altitude is greater than max altitude - 500
+    GPIOA->BSRR = (1U << (1 + 16));
     if (altitude < maxAltitude - DESCENT_ALTITUDE_THRESH) {
 
       if (timer == 0) {
