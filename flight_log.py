@@ -2,6 +2,7 @@
 
 import argparse
 import csv
+from datetime import datetime
 from pathlib import Path
 import struct
 import sys
@@ -64,6 +65,8 @@ def parse_dump(source, output):
     sequence = ground_records = total_records = 0
     expected_ground = None
     seen_flight = False
+    last_timestamp = None
+    resets = 0
 
     while sector := source.read(SECTOR_SIZE):
         if len(sector) != SECTOR_SIZE:
@@ -105,12 +108,87 @@ def parse_dump(source, output):
             records = list(RECORD.iter_unpack(sector[HEADER.size:payload_end]))
             if any(row[-1] >= len(STATES) for row in records):
                 raise ValueError(f"invalid flight state in sector {sequence}")
-            for *values, state in records:
+            for i, (*values, state) in enumerate(records):
+                if last_timestamp is not None and values[0] < last_timestamp:
+                    # timestamp_ms counts from boot, so a rewind means the MCU reset.
+                    resets += 1
+                    print(f"RESET DETECTED: timestamp went {last_timestamp} -> {values[0]} ms "
+                          f"at record {total_records + i + 1} ({phase}, {STATES[state]}); "
+                          "the board rebooted and resumed here.")
+                last_timestamp = values[0]
                 writer.writerow((*values, STATES[state], phase))
             total_records += count
         sequence += 1
 
     raise ValueError(f"no valid completion footer; recovered {total_records} records")
+
+
+def log_command(port, text):
+    """Send one LOG command and return the board's one-line "LOG ..." reply."""
+    port.reset_input_buffer()
+    port.write(text.encode() + b"\n")
+    for _ in range(6):
+        line = port.readline().decode(errors="replace").strip()
+        if line.startswith("LOG "):
+            return line
+    raise ValueError(f"no reply to {text}; check the port and that the board is powered")
+
+
+def wait_for_status(port, wanted, timeout):
+    """Poll LOG STATUS until it equals wanted (or is not a transient status)."""
+    deadline = time.monotonic() + timeout
+    status = log_command(port, "LOG STATUS")
+    while status in ("LOG CHECKING", "LOG CLEARING") and status != wanted:
+        if time.monotonic() > deadline:
+            raise ValueError(f"timed out waiting for the board ({status})")
+        time.sleep(1)
+        status = log_command(port, "LOG STATUS")
+    return status
+
+
+def preflight(port, backup_dir, force):
+    """Save and verify the old log, erase it, and confirm the board is ready to fly."""
+    print("1/4  Checking log status ...")
+    status = wait_for_status(port, None, 30)
+    print(f"     {status}")
+    if status == "LOG RECORDING":
+        raise ValueError("board is recording a flight; power-cycle it on the ground and run again")
+
+    if status == "LOG READY":
+        print("2/4  Log is already empty - nothing to save.")
+    else:
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        raw, table = backup_dir / f"{stamp}.bin", backup_dir / f"{stamp}.csv"
+        print(f"2/4  Saving the old log to {raw} ...")
+        with raw.open("xb") as output:
+            sectors = receive_dump(port, output)
+        print(f"     Saved {sectors} sectors. Verifying ...")
+        time.sleep(0.5)
+        try:
+            with raw.open("rb") as source, table.open("x", encoding="utf-8", newline="") as output:
+                count, dropped = parse_dump(source, output)
+            print(f"     Verified {count} records ({dropped} dropped) -> {table}")
+        except ValueError as error:
+            if not force:
+                raise ValueError(
+                    f"the saved log did not verify ({error}). NOT erasing. Raw dump kept at {raw}; "
+                    "re-run with --force to erase anyway") from None
+            print(f"     WARNING: {error}. Erasing anyway because of --force.")
+
+    print("3/4  Erasing the log ...")
+    reply = log_command(port, "LOG CLEAR")
+    if reply != "LOG CLEARING":
+        raise ValueError(f"board refused LOG CLEAR ({reply}); it must be on the ground (STANDBY)")
+    status = wait_for_status(port, "LOG READY", 180)
+    print("4/4  Final check ...")
+    status = log_command(port, "LOG STATUS")
+    print(f"     {status}")
+    if status != "LOG READY":
+        raise ValueError(f"NOT READY: board says {status}")
+    print("\nPREFLIGHT OK - log is empty and ready to record.")
+    print("Before closing up: power-cycle once and confirm it still reads LOG READY,")
+    print("then connect the charges.")
 
 
 def main():
@@ -123,10 +201,25 @@ def main():
     parse = commands.add_parser("parse", help="decode and verify a saved dump")
     parse.add_argument("input", type=Path)
     parse.add_argument("output", type=Path, help="new .csv output file")
+    pre = commands.add_parser(
+        "preflight", help="save + verify the old log, erase it, confirm LOG READY")
+    pre.add_argument("port", help="serial port, e.g. COM12")
+    pre.add_argument("--baud", type=int, choices=(1000000, 500000), default=1000000)
+    pre.add_argument("--dir", type=Path, default=Path("flight_backups"),
+                     help="where the old log is saved (default: flight_backups/)")
+    pre.add_argument("--force", action="store_true",
+                     help="erase even if the saved log fails verification")
     args = parser.parse_args()
 
     try:
-        if args.command == "download":
+        if args.command == "preflight":
+            try:
+                import serial
+            except ImportError:
+                parser.error("preflight requires pyserial (python -m pip install pyserial)")
+            with serial.Serial(args.port, args.baud, timeout=1.5, write_timeout=2) as port:
+                preflight(port, args.dir, args.force)
+        elif args.command == "download":
             try:
                 import serial
             except ImportError:
