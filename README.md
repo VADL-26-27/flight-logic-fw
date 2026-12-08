@@ -28,37 +28,20 @@ make clean
 
 Use USART2 with STLINK to communicate with Board
 
-### To Read from SPI Flash
+### Download and Plot a Flight
 
-```
- python flight_log.py download <COM PORT> <Binary File Output Name>
-```
+Install the Python dependencies, then run the script with the board's serial port
+and the desired CSV filename.
 
-Example:
-
-```
- python flight_log.py download COM14 flight.bin
+```sh
+python -m pip install pyserial matplotlib pandas
+python flight_log.py COM14 flight.csv
 ```
 
-### To Parse Binary into CSV
-
-```
- python flight_log.py download <Binary File Output Name> <CSV OUTPUT FILE NAME>
-```
-
-Example:
-
-```
-python flight_log.py parse flight.bin flight.csv
-```
-
-### To Plot a CSV
-
-Requires `matplotlib` and `pandas`. Writes `flight.png` next to the CSV, replacing any existing file, unless you pass an output name.
-
-```
-python plot_flight.py flight.csv [output.png] [--title "My title"]
-```
+This downloads and verifies the log and writes `flight.csv` and `flight.png`.
+The altitude panel overlays pressure-derived and filtered altitude in feet.
+Both filenames must be available. Use `--baud 500000` for the lower serial
+rate or `--title "My title"` to override the chart title.
 
 ### To Erase SPI Flash
 
