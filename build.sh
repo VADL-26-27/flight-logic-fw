@@ -27,5 +27,5 @@ done
 make all
 
 if "$DO_FLASH"; then
-    st-flash --reset write build/firmware.bin 0x08000000
+    st-flash --reset write build/firmware-elevator.bin 0x08000000
 fi

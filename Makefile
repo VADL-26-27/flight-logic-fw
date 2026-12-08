@@ -4,7 +4,7 @@ CC      := arm-none-eabi-gcc
 OBJCOPY := arm-none-eabi-objcopy
 SIZE    := arm-none-eabi-size
 
-OUT      := build/firmware
+OUT      := build/firmware-elevator
 LDSCRIPT := STM32F413xx_FLASH.ld
 
 CPUFLAGS := -mcpu=cortex-m4 -mthumb \
