@@ -9,11 +9,11 @@
 #include "latch.h"
 #include "spi_board.h"
 #include "log.h"
+#include "reset_failure_mode.h"
+#include "log_commands.h"
 
 #include <stdbool.h>
 #include <stdint.h>
-#include <string.h>
-#include <math.h>
 
 const char imu_command[] = "$VNWRG,75,2,8,05,0108,0020*XX\r\n";
 
@@ -26,119 +26,14 @@ static float maxAltitude;
 State current_flight_state = STANDBY;
 uint8_t synced;
 
-uint32_t delay = 2000U;
-bool on = false;
-uint32_t switch_on;
-uint8_t packet_count = 0;
-
-uint8_t green = 0;
-uint32_t led_delay = 200U;
-uint32_t last_time = 0;
-
 static bool imu_started = false;
 static uint32_t last_imu_command_ms;
-static bool dump_active;
-static bool dump_queued;
-
-static void oscillate_led(uint8_t osc) {
-  uint32_t now = now_ms();
-
-  if (osc && (uint32_t)(now - last_time) >= led_delay) {
-    green = !green;
-
-    if (green) {
-      GPIOA->BSRR = (1U << 16); // PA0 low = LED on
-    } else {
-      GPIOA->BSRR = (1U << 0); // PA0 high = LED off
-    }
-
-    last_time = now;
-  }
-}
-
-static bool dump_send(const uint8_t *data, uint32_t length) {
-  return usart_write(&uart2, data, length);
-}
-
-static void poll_dump(void) {
-  /* Discard commands sent during the binary stream. */
-  uint8_t byte;
-  for (uint32_t i = 0; i < BUFFER_SIZE && usart_read(&uart2, &byte, 1U); ++i) {
-  }
-  if (!dump_queued)
-    dump_queued = logger_dump_poll(dump_send);
-  if (!dump_queued || atomic_load(&uart2.tx->count) != 0U ||
-      !(uart2.regs->SR & USART_SR_TC))
-    return;
-
-  /* USART1 RX IRQ is disabled. Drop queued bytes and clear hardware errors. */
-  init_buf(uart1.rx);
-  (void)uart1.regs->SR;
-  (void)uart1.regs->DR;
-  synced = 0;
-  NVIC_ClearPendingIRQ(uart1.irqn);
-  NVIC_EnableIRQ(uart1.irqn);
-  dump_active = false;
-}
-
-static void poll_log_commands(void) {
-  static char command[16];
-  static uint32_t length;
-  static bool overflow;
-  static const char *reply;
-
-  if (reply != NULL) {
-    if (!usart_write(&uart2, (const uint8_t *)reply, strlen(reply)))
-      return;
-    reply = NULL;
-  }
-
-  uint8_t byte;
-  for (uint32_t i = 0; i < sizeof(command) && usart_read(&uart2, &byte, 1U);
-       ++i) {
-    if (byte != '\n') {
-      if (length < sizeof(command))
-        command[length++] = (char)byte;
-      else
-        overflow = true;
-      continue;
-    }
-
-    if (length != 0U && command[length - 1U] == '\r')
-      --length;
-
-    bool on_ground =
-        current_flight_state == STANDBY || current_flight_state == LANDED;
-    if (!overflow && length == 10U && memcmp(command, "LOG STATUS", 10U) == 0) {
-      reply = logger_status_reply();
-    } else if (!overflow && length == 9U &&
-               memcmp(command, "LOG CLEAR", 9U) == 0) {
-      reply = on_ground && logger_request_clear() ? "LOG CLEARING\r\n"
-                                                  : "LOG CLEAR REFUSED\r\n";
-    } else if (!overflow && length == 8U &&
-               memcmp(command, "LOG DUMP", 8U) == 0) {
-      if (on_ground && logger_request_dump()) {
-        NVIC_DisableIRQ(uart1.irqn);
-        dump_active = true;
-        dump_queued = false;
-      } else {
-        reply = "\r\nLOG DUMP REFUSED\r\n";
-      }
-    }
-    else if (!overflow && length == 7U && memcmp(command, "VERSION", 7U) == 0) {
-      reply = "Subscale v1.0 Flight Ready\r\n";
-    }
-    length = 0;
-    overflow = false;
-    if (reply != NULL || dump_active)
-      return;
-  }
-}
 
 int main(void) {
   vn_kf_init(&kalman_filter, 0.5f, 0.01f, 0.5f);
 
   hardwareInit();
+  rfm_init(&current_flight_state, &maxAltitude, &state, &kalman_filter);
   board_usart_init();
   board_spi_init();
 
@@ -147,20 +42,17 @@ int main(void) {
   last_imu_command_ms = now_ms();
 
   logger_init(&flash);
+  rfm_wait_for_log_scan(); /* Finds an interrupted log; see reset_failure_mode.h */
 
   while (1) {
-    if ((deployed) && (now_ms() - deployed_time >= LATCH_HOLD_TIME)) {
-      set_latch_low(GPIOB, SW_2);
-      set_latch_low(GPIOA, SW_3);
-      deployed = 0;
-    }
-
-    oscillate_led(oscillate);
+    FlightState_LatchPoll(); /* Drop the latches after the hold time. */
+    led_blink_poll(oscillate);
     spi_poll(&spi1);
     flash_poll(&flash);
 
-    if (dump_active) {
-      poll_dump();
+    if (log_commands_dump_active()) {
+      if (log_commands_dump_poll())
+        synced = 0; /* IMU UART restarted: resync on the next header. */
       continue;
     }
 
@@ -187,6 +79,7 @@ int main(void) {
 
       if (validate_packet(imu_packet)) {
         imu_started = true;
+        rfm_on_imu_packet(imu_packet); /* First packet: resume decision. */
         updateState(imu_packet, &state, &kalman_filter);
 
         if (state.altitude > maxAltitude)
@@ -205,6 +98,7 @@ int main(void) {
 
         if (previous == STANDBY && current_flight_state == LAUNCH)
           logger_start();
+        rfm_track(previous); /* Backup registers: in-flight flag + state. */
 
         if (current_flight_state == STANDBY) {
           logger_push_ground(&record);
@@ -216,10 +110,11 @@ int main(void) {
       }
     }
 
-    poll_log_commands();
-    if (dump_active)
+    log_commands_poll(current_flight_state); /* LOG STATUS/CLEAR/DUMP */
+    if (log_commands_dump_active())
       continue;
     logger_poll();
+    rfm_poll(); /* Resume decision timeout if the IMU is silent. */
     uint32_t now = now_ms();
 
     if (!imu_started && (uint32_t)(now - last_imu_command_ms) >= 1000U) {

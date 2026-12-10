@@ -2,6 +2,7 @@
 
 import argparse
 import csv
+from datetime import datetime
 import math
 from pathlib import Path
 import re
@@ -55,6 +56,8 @@ def receive_dump(port, output):
             raise ValueError(f"serial timeout in sector {sectors}")
         output.write(data)
         sectors += 1
+        if sectors % 16 == 0:
+            print(f"\r     ... {sectors} sectors", end="", flush=True)
 
 
 def parse_dump(source, output):
@@ -67,6 +70,7 @@ def parse_dump(source, output):
     sequence = ground_records = total_records = 0
     expected_ground = None
     seen_flight = False
+    last_timestamp = None
 
     while sector := source.read(SECTOR_SIZE):
         if len(sector) != SECTOR_SIZE:
@@ -108,7 +112,13 @@ def parse_dump(source, output):
             records = list(RECORD.iter_unpack(sector[HEADER.size:payload_end]))
             if any(row[-1] >= len(STATES) for row in records):
                 raise ValueError(f"invalid flight state in sector {sequence}")
-            for *values, state in records:
+            for i, (*values, state) in enumerate(records):
+                if last_timestamp is not None and values[0] < last_timestamp:
+                    # timestamp_ms counts from boot, so a rewind means the MCU reset.
+                    print(f"TIMESTAMP REWIND: timestamp went {last_timestamp} -> {values[0]} ms "
+                          f"at record {total_records + i + 1} ({phase}, {STATES[state]}); "
+                          "possible reboot or timer rollover.")
+                last_timestamp = values[0]
                 writer.writerow((*values, STATES[state], phase))
             total_records += count
         sequence += 1
@@ -116,6 +126,76 @@ def parse_dump(source, output):
     raise ValueError(f"no valid completion footer; recovered {total_records} records")
 
 
+def log_command(port, text):
+    """Send one LOG command and return the board's one-line "LOG ..." reply."""
+    port.reset_input_buffer()
+    port.write(text.encode() + b"\n")
+    for _ in range(6):
+        line = port.readline().decode(errors="replace").strip()
+        if line.startswith("LOG "):
+            return line
+    raise ValueError(f"no reply to {text}; check the port and that the board is powered")
+
+
+def wait_for_status(port, wanted, timeout):
+    """Poll LOG STATUS until it equals wanted (or is not a transient status)."""
+    deadline = time.monotonic() + timeout
+    status = log_command(port, "LOG STATUS")
+    while status in ("LOG CHECKING", "LOG CLEARING") and status != wanted:
+        if time.monotonic() > deadline:
+            raise ValueError(f"timed out waiting for the board ({status})")
+        print(".", end="", flush=True)  # still working: show it is not hung
+        time.sleep(1)
+        status = log_command(port, "LOG STATUS")
+    if status != "LOG CHECKING":
+        print()
+    return status
+
+
+def preflight(port, backup_dir, force):
+    """Save and verify the old log, erase it, and confirm the board is ready to fly."""
+    print("1/4  Checking log status ...")
+    status = wait_for_status(port, None, 30)
+    print(f"     {status}")
+    if status == "LOG RECORDING":
+        raise ValueError("board is recording a flight; power-cycle it on the ground and run again")
+
+    if status == "LOG READY":
+        print("Log is already empty and ready to record.")
+        return
+    else:
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        raw, table = backup_dir / f"{stamp}.bin", backup_dir / f"{stamp}.csv"
+        print(f"2/4  Saving the old log to {raw} ...")
+        with raw.open("xb") as output:
+            sectors = receive_dump(port, output)
+        print(f"\r     Saved {sectors} sectors.            \n     Verifying ...")
+        time.sleep(0.5)
+        try:
+            with raw.open("rb") as source, table.open("x", encoding="utf-8", newline="") as output:
+                count, dropped = parse_dump(source, output)
+            print(f"     Verified {count} records ({dropped} dropped) -> {table}")
+        except ValueError as error:
+            if not force:
+                raise ValueError(
+                    f"the saved log did not verify ({error}). NOT erasing. Raw dump kept at {raw}; "
+                    "re-run with --force to erase anyway") from None
+            print(f"     WARNING: {error}. Erasing anyway because of --force.")
+
+    print("3/4  Erasing the log ...")
+    reply = log_command(port, "LOG CLEAR")
+    if reply != "LOG CLEARING":
+        raise ValueError(f"board refused LOG CLEAR ({reply}); it must be on the ground (STANDBY)")
+    status = wait_for_status(port, "LOG READY", 180)
+    if status != "LOG READY":
+        raise ValueError(f"erase did not complete ({status})")
+    print("4/4  Final check ...")
+    status = log_command(port, "LOG STATUS")
+    print(f"     {status}")
+    if status != "LOG READY":
+        raise ValueError(f"NOT READY: board says {status}")
+    print("\nPREFLIGHT OK - log is empty and ready to record.")
 SURFACE, INK, INK2, MUTED = "#fcfcfb", "#0b0b0b", "#52514e", "#898781"
 GRID, AXIS, BAND = "#e1e0d9", "#c3c2b7", "#f0efec"
 S1, S2, S3 = "#2a78d6", "#eb6834", "#1baf7a"
@@ -237,7 +317,7 @@ def plot_flight(d, title, output, plt, np):
     callout(ax_vel, d.t[i], d.velocity[i], f"Peak {d.velocity[i]:.0f} ft/s at T+{d.t[i]:.1f} s", 16, -2)
     i = d.velocity.idxmin()
     callout(ax_vel, d.t[i], d.velocity[i], f"Descent peak −{abs(d.velocity[i]):.0f} ft/s", 0, 26, ha="center")
-    i = d[d.t < BOOST_WINDOW_S].acceleration.idxmax()
+    i = d[(d.t >= 0) & (d.t < BOOST_WINDOW_S)].acceleration.idxmax()
     callout(ax_acc, d.t[i], d.acceleration[i], f"Boost {d.acceleration[i]:.1f} g", -14, 0, ha="right")
     if (d.flight_state == "LANDED").any():  # otherwise the log has no touchdown to label
         landing = d[d.flight_state.isin(("DEPLOYMENT", "LANDED"))
@@ -275,45 +355,67 @@ def default_title(path):
 
 
 
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("port", help="serial port, e.g. COM14")
-    parser.add_argument("output", type=Path, help="new CSV path; the PNG uses the same stem")
-    parser.add_argument("--baud", type=int, choices=(1000000, 500000), default=1000000)
-    parser.add_argument("--title", help="chart title (default: based on the CSV name)")
-    args = parser.parse_args()
-
-    if args.output.suffix.lower() != ".csv":
-        parser.error("output must have a .csv extension")
-    image = args.output.with_suffix(".png")
-
-    try:
-        import matplotlib
-        import numpy as np
-        import pandas as pd
-        import serial
-    except ImportError as error:
-        parser.error(f"{error}. Install dependencies with python -m pip install pyserial matplotlib pandas")
-
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
+    commands = parser.add_subparsers(dest="command", required=True)
+    download = commands.add_parser("download", help="save a raw dump")
+    parse = commands.add_parser("parse", help="verify a raw dump and write CSV")
+    pre = commands.add_parser("preflight", help="back up and verify the log before clearing it")
+    capture = commands.add_parser("capture", help="download, verify, and write CSV and PNG")
+    for command in (capture, download, pre):
+        command.add_argument("port")
+        command.add_argument("--baud", type=int, choices=(1000000, 500000), default=1000000)
+    parse.add_argument("input", type=Path)
+    for command in (capture, parse, download):
+        command.add_argument("output", type=Path)
+    capture.add_argument("--title")
+    pre.add_argument("--dir", type=Path, default=Path("flight_backups"))
+    pre.add_argument("--force", action="store_true", help="clear even after backup verification fails")
+    argv = sys.argv[1:]
+    if argv and not argv[0].startswith("-") and argv[0] not in commands.choices:
+        argv.insert(0, "capture")
+    args = parser.parse_args(argv)
 
     try:
-        for path in (args.output, image):
-            if path.exists() or path.is_symlink():
-                raise FileExistsError(f"{path} already exists")
-        with tempfile.TemporaryFile() as dump:
+        if args.command in ("parse", "capture") and args.output.suffix.lower() != ".csv":
+            parser.error("output must have a .csv extension")
+        if args.command == "capture":
+            import matplotlib
+            matplotlib.use("Agg")
+            import matplotlib.pyplot as plt
+            import numpy as np
+            import pandas as pd
+            image = args.output.with_suffix(".png")
+            for path in (args.output, image):
+                if path.exists() or path.is_symlink():
+                    raise FileExistsError(f"{path} already exists")
+
+        if args.command == "parse":
+            with args.input.open("rb") as source, args.output.open("x", newline="", encoding="utf-8") as out:
+                count, dropped = parse_dump(source, out)
+        else:
+            import serial
             with serial.Serial(args.port, args.baud, timeout=1.5, write_timeout=2) as port:
-                receive_dump(port, dump)
-            dump.seek(0)
-            with args.output.open("x", encoding="utf-8", newline="") as output:
-                count, dropped = parse_dump(dump, output)
-        print(f"Wrote {args.output}. Verified {count} records, with {dropped} dropped by firmware.")
-        plot_flight(pd.read_csv(args.output), args.title or default_title(args.output), image, plt, np)
-        print(f"Wrote {image}")
-    except (OSError, ValueError) as error:
-        print(f"{error}. Any output already written was preserved.", file=sys.stderr)
-        return 1
+                if args.command == "preflight":
+                    preflight(port, args.dir, args.force)
+                    return 0
+                if args.command == "download":
+                    with args.output.open("xb") as out:
+                        sectors = receive_dump(port, out)
+                    print(f"Wrote {sectors} sectors to {args.output}")
+                    return 0
+                with tempfile.TemporaryFile() as source:
+                    receive_dump(port, source)
+                    source.seek(0)
+                    with args.output.open("x", newline="", encoding="utf-8") as out:
+                        count, dropped = parse_dump(source, out)
+        print(f"Wrote {args.output}. Verified {count} records ({dropped} dropped).")
+        if args.command == "capture":
+            plot_flight(pd.read_csv(args.output), args.title or default_title(args.output), image, plt, np)
+            print(f"Wrote {image}")
+    except (ImportError, OSError, ValueError) as error:
+        parser.exit(1, f"{error}. Any output already written was preserved.\n")
     return 0
 
 

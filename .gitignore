@@ -1,6 +1,7 @@
 build/
 .vscode/
 .~*
+flight_backups/
 *.bin
 *.csv
 outputs/

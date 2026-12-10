@@ -162,6 +162,23 @@ void vn_kf_step(vn_kf_t *kf, float yaw, float pitch, float roll, float ax,
   update_baro(kf, kf->baro_alt);
 }
 
+float vn_kf_pressure_altitude(float p_kpa, float p0_kpa) {
+  return altitude_calculation(p_kpa, p0_kpa);
+}
+
+void vn_kf_resume(vn_kf_t *kf, float p0_kpa, float h_m, float v_mps) {
+  kf->p0_kpa = p0_kpa;
+  kf->initialized = 1;
+  kf->x[0] = h_m;
+  kf->x[1] = v_mps;
+  kf->x[2] = 0.0f;
+  memset(kf->P, 0, sizeof(kf->P));
+  kf->P[0][0] = 100.0f; /* m^2 */
+  kf->P[1][1] = 100.0f; /* (m/s)^2 */
+  kf->P[2][2] = 0.1f;   /* (m/s^2)^2 */
+  kf->baro_alt = h_m;
+}
+
 float vn_kf_altitude(const vn_kf_t *kf) { return kf->x[0]; }
 float vn_kf_velocity(const vn_kf_t *kf) { return kf->x[1]; }
 float vn_kf_bias(const vn_kf_t *kf) { return kf->x[2]; }
