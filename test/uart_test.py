@@ -1,5 +1,5 @@
-PORT = "COM12"
-BAUD = 115200
+PORT = "COM14"
+BAUD = 1000000
 PACKET_SIZE = 36
 HEADER = bytes.fromhex("fa 05 08 01 20 00")
 
