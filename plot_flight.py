@@ -211,11 +211,24 @@ def main():
 
     output = args.output or args.input.with_suffix(".png")
     try:
-        plot_flight(pd.read_csv(args.input), args.title or default_title(args.input), output)
+        d1 = pd.read_csv(args.input)
+        title = args.title or default_title(args.input)
+        plot_flight(d1, title, output)
+        print(f"Wrote {output}")
+
+        # IMU #2 CSV written next to it by flight_log.py parse (<name>_imu2.csv).
+        imu2_path = args.input.with_name(f"{args.input.stem}_imu2{args.input.suffix}")
+        if imu2_path.exists():
+            d2 = pd.read_csv(imu2_path)
+            if d2.empty:
+                print(f"{imu2_path} is empty; skipping the IMU 1 vs IMU 2 comparison.")
+            else:
+                compare = output.with_name(f"{output.stem}_compare{output.suffix}")
+                plot_comparison(d1, d2, f"{title}: IMU 1 vs IMU 2", compare)
+                print(f"Wrote {compare}")
     except (OSError, ValueError) as error:
         print(f"{error}.", file=sys.stderr)
         return 1
-    print(f"Wrote {output}")
     return 0
 
 

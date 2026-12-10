@@ -2,6 +2,7 @@
 
 import argparse
 import csv
+from datetime import datetime
 from pathlib import Path
 import struct
 import sys
@@ -59,6 +60,8 @@ def receive_dump(port, output):
             raise ValueError(f"serial timeout in sector {sectors}")
         output.write(data)
         sectors += 1
+        if sectors % 16 == 0:
+            print(f"\r     ... {sectors} sectors", end="", flush=True)
 
 
 def parse_dump(source, output, imu2_output):
@@ -189,6 +192,91 @@ def run_analyze(args, parser):
     return 0
 
 
+def log_command(port, text):
+    """Send one LOG command; return (status, imu2) from the board's reply.
+
+    This firmware appends IMU #2 health to LOG STATUS, e.g.
+    "LOG READY IMU2 OK 12345", so the reply is split into "LOG READY" and
+    "IMU2 OK 12345" (imu2 is "" when the reply has no IMU2 part).
+    """
+    port.reset_input_buffer()
+    port.write(text.encode() + b"\n")
+    for _ in range(6):
+        line = port.readline().decode(errors="replace").strip()
+        if line.startswith("LOG "):
+            status, _, imu2 = line.partition(" IMU2")
+            return status, ("IMU2" + imu2) if imu2 else ""
+    raise ValueError(f"no reply to {text}; check the port and that the board is powered")
+
+
+def wait_for_status(port, wanted, timeout):
+    """Poll LOG STATUS until it equals wanted (or is not a transient status)."""
+    deadline = time.monotonic() + timeout
+    status, imu2 = log_command(port, "LOG STATUS")
+    while status in ("LOG CHECKING", "LOG CLEARING") and status != wanted:
+        if time.monotonic() > deadline:
+            raise ValueError(f"timed out waiting for the board ({status})")
+        print(".", end="", flush=True)  # still working: show it is not hung
+        time.sleep(1)
+        status, imu2 = log_command(port, "LOG STATUS")
+    if status != "LOG CHECKING":
+        print()
+    return status, imu2
+
+
+def preflight(port, backup_dir, force):
+    """Save and verify the old log, erase it, and confirm the board is ready to fly."""
+    print("1/4  Checking log status ...")
+    status, imu2 = wait_for_status(port, None, 30)
+    print(f"     {status}   [{imu2 or 'no IMU2 report'}]")
+    if status == "LOG RECORDING":
+        raise ValueError("board is recording a flight; power-cycle it on the ground and run again")
+
+    if status == "LOG READY":
+        print("2/4  Log is already empty - nothing to save.")
+    else:
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        raw, table = backup_dir / f"{stamp}.bin", backup_dir / f"{stamp}.csv"
+        table2 = backup_dir / f"{stamp}_imu2.csv"
+        print(f"2/4  Saving the old log to {raw} ...")
+        with raw.open("xb") as output:
+            sectors = receive_dump(port, output)
+        print(f"\r     Saved {sectors} sectors.            \n     Verifying ...")
+        time.sleep(0.5)
+        try:
+            with raw.open("rb") as source, table.open(
+                "x", encoding="utf-8", newline=""
+            ) as output, table2.open("x", encoding="utf-8", newline="") as output2:
+                count, dropped, imu2_count = parse_dump(source, output, output2)
+            print(f"     Verified {count} IMU #1 records ({dropped} dropped) -> {table}")
+            print(f"     Verified {imu2_count} IMU #2 samples -> {table2}")
+        except ValueError as error:
+            if not force:
+                raise ValueError(
+                    f"the saved log did not verify ({error}). NOT erasing. Raw dump kept at {raw}; "
+                    "re-run with --force to erase anyway") from None
+            print(f"     WARNING: {error}. Erasing anyway because of --force.")
+
+    print("3/4  Erasing the log ...")
+    reply, _ = log_command(port, "LOG CLEAR")
+    if reply != "LOG CLEARING":
+        raise ValueError(f"board refused LOG CLEAR ({reply}); it must be on the ground (STANDBY)")
+    wait_for_status(port, "LOG READY", 180)
+    print("4/4  Final check ...")
+    status, imu2 = log_command(port, "LOG STATUS")
+    print(f"     {status}   [{imu2 or 'no IMU2 report'}]")
+    if status != "LOG READY":
+        raise ValueError(f"NOT READY: board says {status}")
+    if not imu2.startswith("IMU2 OK"):
+        print(f"\nWARNING: IMU #2 is not healthy ({imu2 or 'no report'}). The log is empty, but "
+              "IMU #2 will not be recorded until this is fixed.")
+    else:
+        print("\nPREFLIGHT OK - log is empty and ready to record (both IMUs reporting).")
+    print("Before closing up: power-cycle once and confirm it still reads LOG READY,")
+    print("then connect the charges.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -205,11 +293,27 @@ def main():
     analyze.add_argument("port", nargs="?", help="serial port; omit to reuse the existing latest.bin")
     analyze.add_argument("--baud", type=int, choices=(1000000, 500000), default=1000000)
     analyze.add_argument("--dir", type=Path, default=Path("."), help="where latest.* are written")
+    pre = commands.add_parser(
+        "preflight", help="save + verify the old log, erase it, confirm LOG READY")
+    pre.add_argument("port", help="serial port, e.g. COM12")
+    pre.add_argument("--baud", type=int, choices=(1000000, 500000), default=1000000)
+    pre.add_argument("--dir", type=Path, default=Path("flight_backups"),
+                     help="where the old log is saved (default: flight_backups/)")
+    pre.add_argument("--force", action="store_true",
+                     help="erase even if the saved log fails verification")
     args = parser.parse_args()
 
     try:
         if args.command == "analyze":
             return run_analyze(args, parser)
+        if args.command == "preflight":
+            try:
+                import serial
+            except ImportError:
+                parser.error("preflight requires pyserial (python -m pip install pyserial)")
+            with serial.Serial(args.port, args.baud, timeout=1.5, write_timeout=2) as port:
+                preflight(port, args.dir, args.force)
+            return 0
         if args.command == "download":
             try:
                 import serial
