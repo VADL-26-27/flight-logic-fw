@@ -64,11 +64,43 @@ def receive_dump(port, output):
             print(f"\r     ... {sectors} sectors", end="", flush=True)
 
 
+def decode_sector(sector):
+    """Validate one block. Returns (kind, index, count, info, payload_end) or raises ValueError."""
+    magic, kind, flight_id, index, count, info = HEADER.unpack_from(sector)
+    if magic != b"LOG1" or flight_id != LOG_START:
+        raise ValueError("invalid header")
+    if kind not in (1, 2, 3, 4, 5, 6):
+        raise ValueError("unexpected block type")
+    data_block, imu2_block = kind in (2, 3), kind in (5, 6)
+    if data_block and not 1 <= count <= 80:
+        raise ValueError("invalid record count")
+    if imu2_block and not 1 <= count <= IMU2_BLOCK_MAX:
+        raise ValueError("invalid IMU #2 record count")
+    record_size = RECORD.size if data_block else IMU2_RECORD.size if imu2_block else 0
+    payload_end = HEADER.size + count * record_size
+    expected_crc, = CRC.unpack_from(sector, payload_end)
+    if zlib.crc32(sector[:payload_end]) != expected_crc:
+        raise ValueError("CRC mismatch")
+    return kind, index, count, info, payload_end
+
+
+def note_rewind(stream, last, first, row, phase, state=""):
+    """Report an MCU reset: timestamp_ms counts from boot, so a rewind means the board rebooted."""
+    print(f"RESET DETECTED ({stream}): timestamp went {last} -> {first} ms at record {row} "
+          f"({phase}{', ' + state if state else ''}); the board rebooted and resumed here.")
+
+
 def parse_dump(source, output, imu2_output):
     """Write the valid prefix to CSV and return (records, dropped, imu2_records).
 
     IMU #1 rows go to output, IMU #2 rows to imu2_output.
     A missing or invalid footer raises ValueError after writing that prefix.
+
+    A flight that was interrupted by an MCU reset and resumed is accepted. After a
+    resume the log has no second HEADER, block numbers carry on from the last block
+    before the reset, and timestamp_ms restarts from the new boot. The pre-launch
+    data still in RAM at the reset is lost, so the ground records may be fewer than
+    the HEADER promised. A block cut off by the reset (bad CRC) is skipped.
     """
     writer = csv.writer(output)
     writer.writerow(FIELDS)
@@ -78,29 +110,43 @@ def parse_dump(source, output, imu2_output):
     imu2_ground_records = imu2_records = 0
     expected_ground = expected_imu2_ground = None
     seen_flight = seen_imu2_flight = False
+    resumed = False
+    torn = None  # (sector number, error, IMU #1 records the firmware counted in it)
+    torn_records = 0
+    last_ts = last_ts2 = None
 
+    sector_number = -1
     while sector := source.read(SECTOR_SIZE):
+        sector_number += 1
         if len(sector) != SECTOR_SIZE:
-            raise ValueError(f"truncated sector {sequence}")
+            raise ValueError(f"truncated sector {sector_number}")
         if sector == b"\xff" * SECTOR_SIZE:
             break
-        magic, kind, flight_id, index, count, info = HEADER.unpack_from(sector)
-        if magic != b"LOG1" or flight_id != LOG_START or index != sequence:
-            raise ValueError(f"invalid header or sequence in sector {sequence}")
-        if kind not in (1, 2, 3, 4, 5, 6) or (sequence == 0) != (kind == 1):
-            raise ValueError(f"unexpected block type in sector {sequence}")
+        try:
+            kind, index, count, info, payload_end = decode_sector(sector)
+        except ValueError as error:
+            if torn is not None or sequence == 0:
+                raise ValueError(f"{error} in sector {sector_number}") from None
+            # Possibly a write cut off by a reset: the firmware skips this sector
+            # and carries on, so accept it only if a valid block follows.
+            magic, tkind, _, _, tcount, _ = HEADER.unpack_from(sector)
+            counted = tcount if magic == b"LOG1" and tkind in (2, 3) and 1 <= tcount <= 80 else 0
+            torn = (sector_number, error, counted)
+            continue
 
-        data_block = kind in (2, 3)
-        imu2_block = kind in (5, 6)
-        if data_block and not 1 <= count <= 80:
-            raise ValueError(f"invalid record count in sector {sequence}")
-        if imu2_block and not 1 <= count <= IMU2_BLOCK_MAX:
-            raise ValueError(f"invalid IMU #2 record count in sector {sequence}")
-        record_size = RECORD.size if data_block else IMU2_RECORD.size if imu2_block else 0
-        payload_end = HEADER.size + count * record_size
-        expected_crc, = CRC.unpack_from(sector, payload_end)
-        if zlib.crc32(sector[:payload_end]) != expected_crc:
-            raise ValueError(f"CRC mismatch in sector {sequence}")
+        if torn is not None:
+            # The next valid block follows the skipped one, or its sequence number
+            # (if the cut-off block's own header was already unreadable).
+            if index not in (sequence, sequence + 1):
+                raise ValueError(f"{torn[1]} in sector {torn[0]}")
+            print(f"TORN SECTOR {torn[0]} skipped: {torn[1]}; the write was interrupted by a reset.")
+            torn_records += torn[2]
+            resumed = True
+            sequence, torn = index, None
+        elif index != sequence:
+            raise ValueError(f"invalid header or sequence in sector {sector_number}")
+        if (sequence == 0) != (kind == 1):
+            raise ValueError(f"unexpected block type in sector {sector_number}")
 
         if kind == 1:
             # count = IMU #2 pre-launch samples (0 in logs from before IMU #2).
@@ -109,22 +155,34 @@ def parse_dump(source, output, imu2_output):
             expected_ground = info
             expected_imu2_ground = count
         elif kind == 4:
-            if count != total_records or ground_records != expected_ground:
+            if count != total_records + torn_records:
                 raise ValueError("footer record count does not match the log")
-            if imu2_ground_records != expected_imu2_ground:
+            if not resumed and ground_records != expected_ground:
+                raise ValueError("footer record count does not match the log")
+            if not resumed and imu2_ground_records != expected_imu2_ground:
                 raise ValueError("IMU #2 prelaunch count does not match the header")
+            if resumed:
+                print(f"Resumed log: {ground_records}/{expected_ground} IMU #1 and "
+                      f"{imu2_ground_records}/{expected_imu2_ground} IMU #2 pre-launch records "
+                      "survived; the rest were in RAM when the board reset.")
             return total_records, info, imu2_records
-        elif imu2_block:
+        elif kind in (5, 6):
+            rows = list(IMU2_RECORD.iter_unpack(sector[HEADER.size:payload_end]))
+            phase = "ground" if kind == 5 else "flight"
+            for n, row in enumerate(rows):
+                if last_ts2 is not None and row[0] < last_ts2:
+                    resumed = True
+                    note_rewind("IMU #2", last_ts2, row[0], imu2_records + n + 1, phase)
+                last_ts2 = row[0]
             if kind == 5:
                 if seen_imu2_flight or imu2_ground_records + count > expected_imu2_ground:
-                    raise ValueError(f"unexpected IMU #2 ground records in sector {sequence}")
+                    raise ValueError(f"unexpected IMU #2 ground records in sector {sector_number}")
                 imu2_ground_records += count
             else:
-                if imu2_ground_records != expected_imu2_ground:
+                if imu2_ground_records != expected_imu2_ground and not resumed:
                     raise ValueError("IMU #2 flight data starts before all ground records")
                 seen_imu2_flight = True
-            phase = "ground" if kind == 5 else "flight"
-            for timestamp, x, y, z in IMU2_RECORD.iter_unpack(sector[HEADER.size:payload_end]):
+            for timestamp, x, y, z in rows:
                 imu2_writer.writerow((
                     timestamp, x, y, z,
                     round((x >> 4) * IMU2_G_PER_COUNT, 3),
@@ -134,18 +192,23 @@ def parse_dump(source, output, imu2_output):
                 ))
             imu2_records += count
         else:
-            if kind == 2:
-                if seen_flight or ground_records + count > expected_ground:
-                    raise ValueError(f"unexpected ground records in sector {sequence}")
-                ground_records += count
-            else:
-                if ground_records != expected_ground:
-                    raise ValueError("flight data starts before all ground records")
-                seen_flight = True
-            phase = "ground" if kind == 2 else "flight"
             records = list(RECORD.iter_unpack(sector[HEADER.size:payload_end]))
             if any(row[-1] >= len(STATES) for row in records):
-                raise ValueError(f"invalid flight state in sector {sequence}")
+                raise ValueError(f"invalid flight state in sector {sector_number}")
+            phase = "ground" if kind == 2 else "flight"
+            for n, (*values, state) in enumerate(records):
+                if last_ts is not None and values[0] < last_ts:
+                    resumed = True
+                    note_rewind("IMU #1", last_ts, values[0], total_records + n + 1, phase, STATES[state])
+                last_ts = values[0]
+            if kind == 2:
+                if seen_flight or ground_records + count > expected_ground:
+                    raise ValueError(f"unexpected ground records in sector {sector_number}")
+                ground_records += count
+            else:
+                if ground_records != expected_ground and not resumed:
+                    raise ValueError("flight data starts before all ground records")
+                seen_flight = True
             for *values, state in records:
                 writer.writerow((*values, STATES[state], phase))
             total_records += count
@@ -182,7 +245,8 @@ def run_analyze(args, parser):
     import pandas as pd
     import plot_flight
     d1, d2 = pd.read_csv(csv1), pd.read_csv(csv2)
-    plot_flight.plot_flight(d1, "Latest flight telemetry (IMU 1)", out / "latest.png")
+    plot_flight.plot_flight(d1, "Latest flight telemetry (IMU 1)", out / "latest.png",
+                            None if d2.empty else d2)
     print(f"Wrote {out / 'latest.png'}")
     if d2.empty:
         print("IMU #2 log is empty; skipping comparison plot.")

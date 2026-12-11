@@ -94,9 +94,6 @@ void clock_init(void) {
 //latch 1 = PB13 (petal 1) and latch 2 = PB7 (petal 2), latch 3 = PA8 (parachute detachment)
 void latch_init(void) {
 
-  // Enabling buck converter for latch enabling
-  GPIOC->BSRR = (1U << (14 + 16));
-  
   // Set PA8 (Latch_SW3) to low
   GPIOA->BSRR = (1U << (8 + 16));
 
@@ -121,6 +118,32 @@ void latch_init(void) {
 
   GPIOB->MODER &= ~((3U << (2 * 4)) | (3U << (2 * 5)));
   GPIOB->MODER |= ((1U << (2 * 4)) | (1U << (2 * 5)));
+}
+
+void enable_12V_latch(void) {
+  GPIOC->BSRR = (1U << (15 + 16));
+  GPIOC->OTYPER &= ~(1U << 15);
+  GPIOC->PUPDR &= ~(3U << (2 * 15));
+  GPIOC->OSPEEDR &= ~(3U << (2 * 15));
+
+  GPIOC->MODER &= ~(3U << (2 * 15));
+  GPIOC->MODER |= (1U << (2 * 15));
+
+  // Enable, assuming active-high
+  GPIOC->BSRR = 1U << 15;
+}
+
+void enable_12V_tower(void) {
+  GPIOC->BSRR = (1U << (14 + 16));
+  GPIOC->OTYPER &= ~(1U << 14);
+  GPIOC->PUPDR &= ~(3U << (2 * 14));
+  GPIOC->OSPEEDR &= ~(3U << (2 * 14));
+
+  GPIOC->MODER &= ~(3U << (2 * 14));
+  GPIOC->MODER |= (1U << (2 * 14));
+
+  // Enable, assuming active-high
+  GPIOC->BSRR = 1U << 14;
 }
 
 void enable_12V(void) {
@@ -150,6 +173,8 @@ void hardwareInit(void) {
 
   timer_init();
   enable_12V();
+  enable_12V_latch();
+  enable_12V_tower();
   latch_init();
   led0Init();
 }
