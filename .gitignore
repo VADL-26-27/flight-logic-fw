@@ -6,3 +6,4 @@ flight_backups/
 *.csv
 outputs/
 *.png
+.DS_Store
