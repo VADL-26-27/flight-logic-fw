@@ -200,6 +200,8 @@ int main(void) {
         };
         parsePacket(imu_packet, &record.rawPacket);
 
+        usart_write(&uart2, imu_packet, sizeof(imu_packet));
+
         if (previous == STANDBY && current_flight_state == LAUNCH)
           logger_start();
 
