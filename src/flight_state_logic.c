@@ -4,16 +4,6 @@
 #include "hardware.h"
 #include "timer.h"
 
-#define LAUNCH_ACCEL_THRESH 1.5f          /* G */
-#define LAUNCH_TIME_THRESH 50u            /* ms */
-#define DESCENT_ALTITUDE_THRESH 200.0f    /* ft */
-#define DESCENT_TIME_THRESH 100u          /* ms */
-#define DEPLOYMENT_ALTITUDE_THRESH 250.0f /* ft above ground */
-#define DEPLOYMENT_TIME_THRESH 100u       /* ms */
-#define LANDED_VELOCITY_THRESH 2.0f       /* ft/s */
-#define LANDED_TIME_THRESH 100U           /* ms */
-#define LAUNCH_ALTITUDE_THRESH 200.0f     /* ft */
-
 // variables for state transisition
 uint32_t launch_start_time = 0;
 uint32_t launch_time = 0;
