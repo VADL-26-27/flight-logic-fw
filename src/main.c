@@ -200,18 +200,16 @@ int main(void) {
         };
         parsePacket(imu_packet, &record.rawPacket);
 
-        logger_push_flight(&record);
+        if (previous == STANDBY && current_flight_state == LAUNCH)
+          logger_start();
 
-        // if (previous == STANDBY && current_flight_state == LAUNCH)
-        //   logger_start();
-
-        // if (current_flight_state == STANDBY) {
-        //   logger_push_ground(&record);
-        // } else if (previous != LANDED) {
-        //   logger_push_flight(&record);
-        //   if (current_flight_state == LANDED)
-        //     logger_finish();
-        // }
+        if (current_flight_state == STANDBY) {
+          logger_push_ground(&record);
+        } else if (previous != LANDED) {
+          logger_push_flight(&record);
+          if (current_flight_state == LANDED)
+            logger_finish();
+        }
       }
     }
 
