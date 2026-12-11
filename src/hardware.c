@@ -12,6 +12,7 @@ static bool wait_register(volatile uint32_t *reg, uint32_t mask,
   return true;
 }
 
+
 void led0Init(void) {
   GPIOA->MODER &= ~(3U << (1 * 2));
   GPIOA->MODER |= (1U << (1 * 2)); // output
@@ -89,12 +90,18 @@ void clock_init(void) {
   SystemCoreClockUpdate();
 }
 
+//PC14 and 15 (15 only on ground) for buck converter (power), 
+//latch 1 = PB13 (petal 1) and latch 2 = PB7 (petal 2), latch 3 = PA8 (parachute detachment)
 void latch_init(void) {
+
+  // Enabling buck converter for latch enabling
+  GPIOC->BSRR = (1U << (14 + 16));
+  
   // Set PA8 (Latch_SW3) to low
   GPIOA->BSRR = (1U << (8 + 16));
 
-  // Set PB4 (Latch_SW1) and PB5 (Latch_SW2) to low
-  GPIOB->BSRR = (1U << (4 + 16)) | (1U << (5 + 16));
+  // Set PB13 (Latch_SW1) and PB7 (Latch_SW2) to low
+  GPIOB->BSRR = (1U << (13 + 16)) | (1U << (7 + 16));
 
   // Push-Pull Output Type
   GPIOA->OTYPER &= ~(1U << 8);

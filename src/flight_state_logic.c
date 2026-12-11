@@ -59,7 +59,7 @@ void FlightState_Update(State *current_flight_state, float altitude,
 
   case LAUNCH: // LAUNCH
     // while altitude is greater than max altitude - 500
-    GPIOA->BSRR = (1U << (1 + 16));
+    //GPIOA->BSRR = (1U << (1 + 16));
     if (altitude < maxAltitude - DESCENT_ALTITUDE_THRESH) {
 
       if (timer == 0) {
@@ -123,7 +123,7 @@ void FlightState_Update(State *current_flight_state, float altitude,
     }
     break;
   case LANDED:                // LANDED
-    GPIOA->BSRR = (1U << 16); // PA0 low = LED on (active-low)
+    GPIOA->BSRR = (1U << 17); // PA1 low = LED on (active-low)
     break;
   }
 }

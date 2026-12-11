@@ -212,14 +212,20 @@ def log_command(port, text):
 def wait_for_status(port, wanted, timeout):
     """Poll LOG STATUS until it equals wanted (or is not a transient status)."""
     deadline = time.monotonic() + timeout
-    status, imu2 = log_command(port, "LOG STATUS")
-    while status in ("LOG CHECKING", "LOG CLEARING") and status != wanted:
+    status, imu2 = log_command(port, "LOG STATUS")  # no reply here is a real error
+    while status in ("LOG CHECKING", "LOG CLEARING", "LOG BUSY") and status != wanted:
         if time.monotonic() > deadline:
             raise ValueError(f"timed out waiting for the board ({status})")
         print(".", end="", flush=True)  # still working: show it is not hung
         time.sleep(1)
-        status, imu2 = log_command(port, "LOG STATUS")
-    if status != "LOG CHECKING":
+        try:
+            status, imu2 = log_command(port, "LOG STATUS")
+        except ValueError:
+            # The board can go quiet for several seconds while it erases flash.
+            # The erase continues on the board, so keep asking until the deadline.
+            print("?", end="", flush=True)
+            status = "LOG BUSY"
+    if status not in ("LOG CHECKING", "LOG BUSY"):
         print()
     return status, imu2
 
