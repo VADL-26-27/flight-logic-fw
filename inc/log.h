@@ -4,7 +4,7 @@
 #include "flash_mem.h"
 
 #define PRELAUNCH_RECORDS 3000U
-#define FLIGHT_BUFFER_RECORDS 128U
+#define FLIGHT_BUFFER_RECORDS 160U
 
 #include <stdint.h>
 #include "flight_state_logic.h"
@@ -40,6 +40,15 @@ typedef struct {
 } FlightBuf;
 
 typedef struct {
+  uint32_t timestamp_ms;
+  uint32_t flight_state; /* State of the newest stored record. */
+  float altitude;        /* ft, post-KF. Up to one flight buffer stale. */
+  float velocity;        /* ft/s, post-KF. Up to one flight buffer stale. */
+  bool ground_valid;
+  float ground_pressure; /* kPa, first stored pre-launch record. */
+} ResumeInfo;
+
+typedef struct {
   Imu2Sample records[IMU2_PRELAUNCH_RECORDS];
   uint32_t next_write;
   uint32_t count;
@@ -53,6 +62,14 @@ typedef struct {
 
 void logger_init(flash_t *device);
 void logger_poll(void);
+
+/* Reset recovery (see reset_failure_mode.h). logger_booting() is true until
+ * the boot scan has run. If the log was cut off mid-flight,
+ * logger_get_resume_info() returns true until logger_set_resume() is called:
+ * true continues the log in place, false treats it as an occupied log. */
+bool logger_booting(void);
+bool logger_get_resume_info(ResumeInfo *out);
+void logger_set_resume(bool resume);
 
 bool logger_request_clear(void);
 const char *logger_status_reply(void);

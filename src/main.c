@@ -9,6 +9,7 @@
 #include "latch.h"
 #include "spi_board.h"
 #include "log.h"
+#include "reset_failure_mode.h"
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -159,8 +160,12 @@ static void poll_log_commands(void) {
       reply = status_reply();
     } else if (!overflow && length == 9U &&
                memcmp(command, "LOG CLEAR", 9U) == 0) {
-      reply = on_ground && logger_request_clear() ? "LOG CLEARING\r\n"
-                                                  : "LOG CLEAR REFUSED\r\n";
+      if (on_ground && logger_request_clear()) {
+        rfm_clear_in_flight(); /* A cleared log must not be resumed. */
+        reply = "LOG CLEARING\r\n";
+      } else {
+        reply = "LOG CLEAR REFUSED\r\n";
+      }
     } else if (!overflow && length == 8U &&
                memcmp(command, "LOG DUMP", 8U) == 0) {
       if (on_ground && logger_request_dump()) {
@@ -178,10 +183,25 @@ static void poll_log_commands(void) {
   }
 }
 
+/* IMU #2 raw samples: ground ring before launch, flight log after. Samples
+ * taken while the reset-resume decision is pending are dropped. */
+static void drain_imu2(void) {
+  Imu2Sample imu2_sample;
+  while (imu2_take_sample(&imu2, &imu2_sample)) {
+    if (rfm_resume_pending())
+      continue;
+    if (current_flight_state == STANDBY)
+      logger_push_imu2_ground(&imu2_sample);
+    else if (current_flight_state != LANDED)
+      logger_push_imu2_flight(&imu2_sample);
+  }
+}
+
 int main(void) {
   vn_kf_init(&kalman_filter, 0.5f, 0.01f, 0.5f);
 
   hardwareInit();
+  rfm_init(&current_flight_state, &maxAltitude, &state, &kalman_filter);
   board_usart_init();
   board_spi_init();
 
@@ -193,6 +213,7 @@ int main(void) {
    * before logger_init() so the bus is still idle. */
   (void)imu2_init(&imu2);
   logger_init(&flash);
+  rfm_wait_for_log_scan(); /* Finds an interrupted log; blocks up to 1 s. */
 
   while (1) {
     if ((deployed) && (now_ms() - deployed_time >= LATCH_HOLD_TIME)) {
@@ -210,6 +231,9 @@ int main(void) {
       poll_dump();
       continue;
     }
+
+    /* Flush stale samples before the first packet can end the resume wait. */
+    drain_imu2();
 
     while (1) {
       // Search for the packet header.
@@ -234,6 +258,7 @@ int main(void) {
 
       if (validate_packet(imu_packet)) {
         imu_started = true;
+        rfm_on_imu_packet(imu_packet); /* First packet: resume decision. */
         updateState(imu_packet, &state, &kalman_filter);
 
         if (state.altitude > maxAltitude)
@@ -252,6 +277,7 @@ int main(void) {
 
         if (previous == STANDBY && current_flight_state == LAUNCH)
           logger_start();
+        rfm_track(previous); /* Backup registers: in-flight flag + state. */
 
         if (current_flight_state == STANDBY) {
           logger_push_ground(&record);
@@ -263,19 +289,13 @@ int main(void) {
       }
     }
 
-    /* IMU #2 raw samples: ground ring before launch, flight log after. */
-    Imu2Sample imu2_sample;
-    while (imu2_take_sample(&imu2, &imu2_sample)) {
-      if (current_flight_state == STANDBY)
-        logger_push_imu2_ground(&imu2_sample);
-      else if (current_flight_state != LANDED)
-        logger_push_imu2_flight(&imu2_sample);
-    }
+    drain_imu2();
 
     poll_log_commands();
     if (dump_active)
       continue;
     logger_poll();
+    rfm_poll(); /* Resume decision timeout if the IMU is silent. */
     uint32_t now = now_ms();
 
     if (!imu_started && (uint32_t)(now - last_imu_command_ms) >= 1000U) {

@@ -1,8 +1,10 @@
 #include "log.h"
+#include "spi_board.h"
 #include <string.h>
 
 /* Sector 0 is reserved for the existing flash bench test. */
 #define LOG_START FLASH_SECTOR_SIZE
+#define LOG_EMPTY UINT32_MAX
 #define LOG_MAGIC 0x31474F4CU /* "LOG1" in little-endian byte order. */
 #define RECORD_BYTES 48U
 #define BLOCK_RECORDS 80U
@@ -24,6 +26,7 @@ typedef enum {
 
 typedef enum {
   LOGGER_PROBING,
+  LOGGER_AWAIT_RESUME, /* Must stay below LOGGER_OCCUPIED. */
   LOGGER_CHECKING_SECTOR,
   LOGGER_READY,
   LOGGER_WRITING,
@@ -85,6 +88,12 @@ typedef enum {
   DUMP_END,
   DUMP_ERROR
 } DumpStage;
+
+static ResumeInfo resume_info;
+static uint32_t resume_sector; /* Newest used sector. */
+static uint32_t resume_sequence;
+static uint32_t resume_records;
+static uint32_t resume_imu2_records;
 
 static DumpStage dump_stage;
 static uint32_t dump_address;
@@ -158,6 +167,166 @@ static bool sector_is_blank(void) {
 }
 
 #pragma GCC pop_options
+
+/* Boot-time log scan and resume. Not hot paths, so left at the default
+ * optimization level. */
+static bool read_blocking(uint32_t address, uint8_t *data, uint32_t len) {
+  if (!flash_read(storage, address, data, len))
+    return false;
+
+  uint32_t start = now_ms();
+  while (storage->busy) {
+    spi_poll(storage->spi); /* flash_poll() waits for SPI completion. */
+    flash_poll(storage);
+    /* An IMU #2 transfer already in flight holds the shared bus until its
+     * result is taken, which would stall this read. */
+    imu2_poll(&imu2);
+    /* Feed the watchdog here if it is running. */
+    if ((uint32_t)(now_ms() - start) > 500U)
+      return false;
+  }
+  bool ok = storage->result == FLASH_RESULT_OK;
+  return flash_ack_result(storage) && ok;
+}
+
+static uint32_t get_word(uint32_t offset) {
+  return (uint32_t)block[offset] | ((uint32_t)block[offset + 1U] << 8) |
+         ((uint32_t)block[offset + 2U] << 16) |
+         ((uint32_t)block[offset + 3U] << 24);
+}
+
+static float get_float(uint32_t offset) {
+  uint32_t bits = get_word(offset);
+  float value;
+  memcpy(&value, &bits, sizeof(value));
+  return value;
+}
+
+/* Runs once after the probe. Scans the sector headers to find the end of the
+ * log. Returns LOGGER_AWAIT_RESUME if the log was cut off mid-flight (main
+ * decides via logger_set_resume()), LOGGER_CHECKING_SECTOR for a normal
+ * startup, or LOGGER_ERROR on a flash read error. */
+static LoggerStatus logger_resume(void) {
+  uint32_t last_sector = LOG_EMPTY; /* Newest used sector, any kind. */
+  uint32_t last_kind = 0;
+  uint32_t last_seq = 0;
+  uint32_t last_data_sector = LOG_EMPTY; /* Newest GROUND/FLIGHT block. */
+  uint32_t last_data_count = 0;
+  uint32_t first_ground_sector = LOG_EMPTY;
+  uint32_t total_records = 0;
+  uint32_t total_imu2_records = 0;
+
+  memset(&resume_info, 0, sizeof(resume_info));
+
+  /* 1. Walk the sector headers until the first blank sector. */
+  for (uint32_t addr = LOG_START; addr < FLASH_CAPACITY_BYTES;
+       addr += FLASH_SECTOR_SIZE) {
+    if (!read_blocking(addr, block, 24U))
+      return LOGGER_ERROR;
+
+    uint32_t magic = get_word(0);
+    if (magic == LOG_EMPTY)
+      break; /* Blank: end of the log. */
+    last_sector = addr;
+    if (magic != LOG_MAGIC)
+      continue; /* Torn or corrupt: count as used and skip. */
+
+    uint32_t kind = get_word(4);
+    uint32_t count = get_word(16);
+    if ((kind == BLOCK_GROUND || kind == BLOCK_FLIGHT) && count > 0U &&
+        count <= BLOCK_RECORDS) {
+      total_records += count;
+      last_data_sector = addr;
+      last_data_count = count;
+      if (kind == BLOCK_GROUND && first_ground_sector == LOG_EMPTY)
+        first_ground_sector = addr;
+    }
+    if ((kind == BLOCK_IMU2_GROUND || kind == BLOCK_IMU2_FLIGHT) &&
+        count > 0U && count <= IMU2_BUFFER_RECORDS)
+      total_imu2_records += count;
+    last_kind = kind;
+    last_seq = get_word(12);
+  }
+
+  /* 2. Empty log, or flight already finished: normal startup. */
+  if (last_sector == LOG_EMPTY || last_kind == BLOCK_FOOTER)
+    return LOGGER_CHECKING_SECTOR;
+
+  /* 3. Cut off mid-flight. Read the newest record and the ground pressure.
+   * Blocks are only written after launch, so a log with no data block yet
+   * (reset right after the HEADER) still means LAUNCH. */
+  resume_info.flight_state = LAUNCH;
+  if (last_data_sector != LOG_EMPTY) {
+    uint32_t addr =
+        last_data_sector + 24U + (last_data_count - 1U) * RECORD_BYTES;
+    if (!read_blocking(addr, block, RECORD_BYTES))
+      return LOGGER_ERROR;
+    resume_info.timestamp_ms = get_word(0);
+    resume_info.altitude = get_float(32);
+    resume_info.velocity = get_float(36);
+    resume_info.flight_state = get_word(44);
+  }
+
+  if (first_ground_sector != LOG_EMPTY) {
+    if (!read_blocking(first_ground_sector + 24U + 28U, block, 4U))
+      return LOGGER_ERROR;
+    float pressure = get_float(0);
+    resume_info.ground_valid = pressure > 10.0f && pressure < 120.0f;
+    resume_info.ground_pressure = pressure;
+  }
+
+  resume_sector = last_sector;
+  resume_sequence = last_seq;
+  resume_records = total_records;
+  resume_imu2_records = total_imu2_records;
+  return LOGGER_AWAIT_RESUME;
+}
+
+bool logger_booting(void) { return logger_status == LOGGER_PROBING; }
+
+bool logger_get_resume_info(ResumeInfo *out) {
+  if (out == NULL || logger_status != LOGGER_AWAIT_RESUME)
+    return false;
+  *out = resume_info;
+  return true;
+}
+
+void logger_set_resume(bool resume) {
+  if (logger_status != LOGGER_AWAIT_RESUME)
+    return;
+
+  if (!resume) {
+    /* Normal startup: the interrupted log reads OCCUPIED. */
+    sector = LOG_START;
+    logger_status = LOGGER_CHECKING_SECTOR;
+    return;
+  }
+
+  /* Continue in the next blank sector without a second HEADER block. */
+  sector = resume_sector + FLASH_SECTOR_SIZE;
+  block_sequence = resume_sequence + 1U;
+  records_written = resume_records;
+  ground_remaining = 0;
+  flight[0].count = flight[1].count = 0;
+  flight[0].state = flight[1].state = LOG_BUF_FREE;
+  fill_index = write_index = 0;
+  flight_offset = 0;
+  dropped_records = 0;
+
+  /* IMU #2: RAM buffers were lost in the reset; start empty. The ground ring
+   * is frozen because started is true. */
+  imu2_records_written = resume_imu2_records;
+  imu2_ground_remaining = imu2_ground_total = 0;
+  imu2_flight[0].count = imu2_flight[1].count = 0;
+  imu2_flight[0].state = imu2_flight[1].state = LOG_BUF_FREE;
+  imu2_fill_index = imu2_write_index = 0;
+  imu2_dropped_records = 0;
+  prefer_imu2 = false;
+
+  started = true;
+  finishing = false;
+  logger_status = sector >= FLASH_CAPACITY_BYTES ? LOGGER_FULL : LOGGER_READY;
+}
 
 static void write_block(BlockKind kind, uint32_t count, uint32_t info) {
   uint32_t length = 0;
@@ -277,6 +446,7 @@ const char *logger_status_reply(void) {
   case LOGGER_WRITING:
     return "LOG RECORDING\r\n";
   case LOGGER_PROBING:
+  case LOGGER_AWAIT_RESUME:
   case LOGGER_CHECKING_SECTOR:
     return "LOG CHECKING\r\n";
   case LOGGER_CLEAR_SCANNING:
@@ -304,6 +474,8 @@ static void clear_complete(void) {
   imu2_ground_remaining = imu2_ground_total = 0;
   imu2_records_written = imu2_dropped_records = 0;
   prefer_imu2 = false;
+  memset(&resume_info, 0, sizeof(resume_info));
+  resume_sector = resume_sequence = resume_records = resume_imu2_records = 0;
   started = finishing = false;
   logger_status = LOGGER_READY;
 }
@@ -385,6 +557,8 @@ void logger_start(void) {
   }
   if (logger_status >= LOGGER_OCCUPIED)
     return;
+  if (started)
+    return; /* Resumed after a reset: ground data was already logged. */
 
   ground_index = (ground.next_write + PRELAUNCH_RECORDS - ground.count) %
                  PRELAUNCH_RECORDS;
@@ -467,7 +641,8 @@ void logger_poll(void) {
     }
     switch (logger_status) {
     case LOGGER_PROBING:
-      logger_status = LOGGER_CHECKING_SECTOR;
+      /* Probe acked and flash idle: scan for an interrupted log. */
+      logger_status = logger_resume();
       break;
     case LOGGER_CHECKING_SECTOR:
       logger_status = sector_is_blank() ? LOGGER_READY : LOGGER_OCCUPIED;
