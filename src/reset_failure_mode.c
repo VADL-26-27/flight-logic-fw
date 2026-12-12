@@ -24,6 +24,7 @@
 #define BKP_GROUND_KPA RTC->BKP2R
 #define BKP_MAX_ALT_FT RTC->BKP3R
 #define BKP_VELOCITY_FT RTC->BKP4R
+#define BKP_DEPLOYMENT_HISTORY RTC->BKP5R
 
 #define RESUME_MIN_AGL_FT 10.0f
 #define RESUME_LANDED_AGL_FT 30.0f /* DEPLOYMENT below this -> LANDED. */
@@ -62,6 +63,7 @@ static void backup_save_flight(void) {
   BKP_STATE = (uint32_t)*flight_state;
   BKP_MAX_ALT_FT = float_bits(*max_altitude);
   BKP_VELOCITY_FT = float_bits(imu_state->velocity);
+  BKP_DEPLOYMENT_HISTORY = FlightState_GetDeploymentHistory();
 }
 
 static void set_in_flight(bool in_flight) {
@@ -96,6 +98,7 @@ static void decide_resume(const IMUPacket *live) {
     ground_kpa = bits_float(BKP_GROUND_KPA);
     max_alt_ft = bits_float(BKP_MAX_ALT_FT);
     velocity_ft = bits_float(BKP_VELOCITY_FT);
+    FlightState_SetDeploymentHistory((uint8_t)BKP_DEPLOYMENT_HISTORY);
   } else if (have_log && info.ground_valid && live_kpa != NULL &&
              info.flight_state != LANDED) {
     /* Power loss: trust the log only if we are really above ground. */
@@ -169,8 +172,8 @@ static void decide_resume(const IMUPacket *live) {
   vn_kf_resume(kalman_filter, ground_kpa, h_m, velocity_ft / FT_PER_M);
 
   /* Reset under canopy near the ground (backup flag or power loss): treat as
-   * landed. Needs a live IMU reading; without one stay in DEPLOYMENT (it
-   * never fires charges). The power-loss case relies on the log being
+   * landed. Needs a live IMU reading; without one stay in DEPLOYMENT
+   * until IMU updates resume. The power-loss case relies on the log being
    * cleared between flights; see the note in the power-loss branch above. */
   if (resume_state == DEPLOYMENT && live_kpa != NULL &&
       h_m * FT_PER_M < RESUME_LANDED_AGL_FT) {
@@ -194,7 +197,7 @@ static void decide_resume(const IMUPacket *live) {
   oscillate = 1;
   resumed_flight = true;
   /* Save DEPLOYMENT before firing, so a brownout from the charges resumes
-   * in DEPLOYMENT and never fires twice. */
+   * in DEPLOYMENT without repeating the primary attempt. */
   set_in_flight(true);
   if (deploy_now)
     FlightState_Deploy(flight_state);

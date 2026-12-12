@@ -82,7 +82,7 @@ void log_commands_poll(State flight_state) {
         reply = "\r\nLOG DUMP REFUSED\r\n";
       }
     } else if (!overflow && length == 7U && memcmp(command, "VERSION", 7U) == 0) {
-      reply = "Subscale v1.1 Flight Ready, Added Reset Recovery\r\n";
+      reply = "Version: subscale-fc-firmware-v1-1\r\n";
     }
     length = 0;
     overflow = false;

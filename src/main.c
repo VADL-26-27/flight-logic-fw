@@ -95,6 +95,7 @@ int main(void) {
             .flightState = current_flight_state,
         };
         parsePacket(imu_packet, &record.rawPacket);
+        usart_write(&uart2, (const uint8_t*) imu_packet, sizeof(imu_packet));
 
         if (previous == STANDBY && current_flight_state == LAUNCH)
           logger_start();
