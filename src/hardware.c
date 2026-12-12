@@ -159,6 +159,28 @@ void enable_12V(void) {
   GPIOC->BSRR = 1U << 13;
 }
 
+void redLedInit(void) {
+  GPIOA->MODER &= ~(3U << (2 * 12));
+  GPIOA->MODER |= (1U << (2 * 12)); // output
+
+  GPIOA->OTYPER &= ~(1U << 12); // push-pull
+
+  GPIOA->PUPDR &= ~(3U << (12 * 2)); // no pull
+
+  GPIOA->BSRR = (1U << 12); // low = LED off
+}
+
+void greenLedInit(void) {
+  GPIOB->MODER &= ~(3U << (2 * 2));
+  GPIOB->MODER |= (1U << (2 * 2)); // output
+
+  GPIOB->OTYPER &= ~(1U << 2); // push-pull
+
+  GPIOB->PUPDR &= ~(3U << (2 * 2)); // no pull
+
+  GPIOB->BSRR = (1U << (2 + 16)); // low = LED off
+}
+
 void hardwareInit(void) {
   // Enable clock
   RCC->AHB1ENR |=
@@ -176,5 +198,7 @@ void hardwareInit(void) {
   enable_12V_latch();
   enable_12V_tower();
   latch_init();
+  redLedInit();
+  greenLedInit();
   led0Init();
 }

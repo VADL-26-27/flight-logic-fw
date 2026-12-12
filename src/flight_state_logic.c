@@ -4,14 +4,14 @@
 #include "hardware.h"
 #include "timer.h"
 
-#define LAUNCH_ACCEL_THRESH 0.5f          /* G */
+#define LAUNCH_ACCEL_THRESH 1.0f          /* G */
 #define LAUNCH_TIME_THRESH 100u           /* ms */
-#define DESCENT_ALTITUDE_THRESH 10.0f    /* ft */
+#define DESCENT_ALTITUDE_THRESH 50.0f    /* ft */
 #define DESCENT_TIME_THRESH 100u          /* ms */
 #define DEPLOYMENT_TIME_THRESH 100u       /* ms */
 #define LANDED_VELOCITY_THRESH 2.0f       /* ft/s */
 #define LANDED_TIME_THRESH 100U           /* ms */
-#define LAUNCH_ALTITUDE_THRESH 400U       /* ft */
+#define LAUNCH_ALTITUDE_THRESH 100.0f       /* ft */
 
 // variables for state transisition
 uint32_t launch_start_time = 0;
@@ -126,7 +126,7 @@ void FlightState_Update(State *current_flight_state, float altitude,
     }
     break;
   case LANDED:                // LANDED
-    GPIOA->BSRR = (1U << 17); // PA1 low = LED on (active-low)
+    GPIOB->BSRR = (1U << 2); // Green LED ON
     break;
   }
 }

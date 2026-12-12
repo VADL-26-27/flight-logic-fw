@@ -48,9 +48,9 @@ static void oscillate_led(uint8_t osc) {
     green = !green;
 
     if (green) {
-      GPIOA->BSRR = (1U << 17); // PA low = LED on
+      GPIOA->BSRR = (1U << (12 + 16)); // PA12 low = LED on
     } else {
-      GPIOA->BSRR = (1U << 1); // PA1 high = LED off
+      GPIOA->BSRR = (1U << 12); // PA12 high = LED off
     }
 
     last_time = now;
@@ -175,6 +175,9 @@ static void poll_log_commands(void) {
       } else {
         reply = "\r\nLOG DUMP REFUSED\r\n";
       }
+    }
+    else if (!overflow && length == 7U && memcmp(command, "VERSION", 7U) == 0) {
+      reply = "Version: fc-firmware-drop-v2-1";
     }
     length = 0;
     overflow = false;
