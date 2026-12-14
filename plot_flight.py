@@ -18,7 +18,7 @@ SURFACE, INK, INK2, MUTED = "#fcfcfb", "#0b0b0b", "#52514e", "#898781"
 GRID, AXIS, BAND = "#e1e0d9", "#c3c2b7", "#f0efec"
 S1, S2, S3 = "#2a78d6", "#eb6834", "#1baf7a"
 PANELS = (
-    ("Altitude (ft, filtered)", 2.0),
+    ("Altitude (ft)", 2.0),
     ("Vertical velocity (ft/s, filtered)", 1.5),
     ("Vertical acceleration (g, filtered)", 1.3),
     ("Body acceleration (m/s²)", 1.5),
@@ -59,7 +59,19 @@ def callout(ax, x, y, text, dx, dy, ha="left"):
     ax.plot([x], [y], "o", ms=6, color=S1, mec=SURFACE, mew=1.5, zorder=5)
 
 
-def plot_flight(d, title, output):
+def pressure_altitude(d, p0_kpa=None):
+    """Use the pressure conversion from src/vn_kalman.c, in feet."""
+    scale = 44330.0 * 3.28084
+    exponent = 0.190295
+    pressure = d.pressure.where(np.isfinite(d.pressure) & (d.pressure > 0))
+    if p0_kpa is None:
+        p0_kpa = next(iter(pressure.dropna()), np.nan)
+    if not np.isfinite(p0_kpa) or p0_kpa <= 0:
+        raise ValueError("Need a positive reference pressure in kPa (use --p0-kpa)")
+    return scale * (1 - (pressure / p0_kpa) ** exponent)
+
+
+def plot_flight(d, title, output, p0_kpa=None):
     launch = d.loc[d.flight_state == "LAUNCH", "timestamp_ms"]
     if launch.empty:
         raise ValueError("log never reaches LAUNCH, so it has no T=0 to plot against")
@@ -98,9 +110,13 @@ def plot_flight(d, title, output):
         ax.set_xlim(xmin, xmax)
 
     ax_alt, ax_vel, ax_acc, ax_body, ax_att, ax_p = axes
-    ax_alt.plot(d.t, d.altitude, color=S1, lw=2)
+    baro = pressure_altitude(d, p0_kpa)
+    ax_alt.plot(d.t, d.altitude, color=S1, lw=2, label="Filtered")
+    ax_alt.plot(d.t, baro, color=S2, lw=1.1, ls="--", label="Pressure (first sample = 0 ft)" if p0_kpa is None else "Pressure (custom reference)")
+    ax_alt.legend(loc="upper left", frameon=False)
     # Headroom so the apogee callout clears the state names above the panel.
-    ax_alt.set_ylim(top=d.altitude.max() + 0.128 * np.ptp(d.altitude))
+    lo, hi = ax_alt.get_ylim()
+    ax_alt.set_ylim(top=hi + 0.078 * (hi - lo))
     ax_vel.plot(d.t, d.velocity, color=S1, lw=1.6)
     ax_acc.plot(d.t, d.acceleration, color=S1, lw=1.1)
     ax_p.plot(d.t, d.pressure, color=S1, lw=1.6)
@@ -157,11 +173,12 @@ def main():
     parser.add_argument("output", type=Path, nargs="?",
                         help="image to write, replacing any existing file (default: input name with .png)")
     parser.add_argument("--title", help="chart title (default: based on the input name)")
+    parser.add_argument("--p0-kpa", type=float, help="reference pressure in kPa (default: first valid pressure)")
     args = parser.parse_args()
 
     output = args.output or args.input.with_suffix(".png")
     try:
-        plot_flight(pd.read_csv(args.input), args.title or default_title(args.input), output)
+        plot_flight(pd.read_csv(args.input), args.title or default_title(args.input), output, args.p0_kpa)
     except (OSError, ValueError) as error:
         print(f"{error}.", file=sys.stderr)
         return 1
