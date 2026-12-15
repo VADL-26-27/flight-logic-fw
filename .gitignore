@@ -7,3 +7,4 @@ flight_backups/
 *.bin
 .DS_Store
 __pycache__/
+data/
