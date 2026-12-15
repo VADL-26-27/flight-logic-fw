@@ -159,7 +159,7 @@ static void poll_log_commands(void) {
       }
     }
     else if (!overflow && length == 7U && memcmp(command, "VERSION", 7U) == 0) {
-      reply = "Version: fc-firmware-drop-v2-1";
+      reply = "Version: fc-firmware-v2-1";
     }
     length = 0;
     overflow = false;
@@ -201,12 +201,7 @@ int main(void) {
   rfm_wait_for_log_scan(); /* Finds an interrupted log; blocks up to 1 s. */
 
   while (1) {
-    if ((deployed) && (now_ms() - deployed_time >= LATCH_HOLD_TIME)) {
-      set_latch_low(GPIOB, SW_2);
-      set_latch_low(GPIOA, SW_3);
-      deployed = 0;
-    }
-    
+    FlightState_LatchPoll();
     spi_poll(&spi1);
     flash_poll(&flash);
     imu2_poll(&imu2); /* Same bus as the flash; queues raw samples. */
