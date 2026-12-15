@@ -14,8 +14,8 @@ typedef enum { STANDBY, LAUNCH, DESCENT, DEPLOYMENT, LANDED } State;
 #define LANDED_TIME_THRESH 100U           /* ms */
 #define LAUNCH_ALTITUDE_THRESH 100.0f      /* ft */
 
-#define DEPLOYMENT_BACKUP1_ALTITUDE_THRESH 30.0f /* ft above ground */
-#define DEPLOYMENT_BACKUP2_ALTITUDE_THRESH 15.0f  /* ft above ground */
+#define DEPLOYMENT_BACKUP1_ALTITUDE_THRESH 150.0f /* ft above ground */
+#define DEPLOYMENT_BACKUP2_ALTITUDE_THRESH 75.0f  /* ft above ground */
 
 #define LED_DELAY 200U /* ms */
 
