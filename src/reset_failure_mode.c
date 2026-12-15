@@ -191,7 +191,21 @@ static void decide_resume(const IMUPacket *live) {
 
   *flight_state = deploy_now ? DEPLOYMENT : resume_state;
   *max_altitude = max_alt_ft;
-  oscillate = 1;
+  
+  switch (*flight_state) {
+  case LAUNCH:
+    oscillate = (1U << 0);
+    break;
+  case DESCENT:
+    oscillate = (1U << 1);
+    break;
+  case DEPLOYMENT:
+    oscillate = (1U << 2);
+    break;
+  default:
+    oscillate = 0;
+    break;
+  }
   resumed_flight = true;
   /* Save DEPLOYMENT before firing, so a brownout from the charges resumes
    * in DEPLOYMENT and never fires twice. */

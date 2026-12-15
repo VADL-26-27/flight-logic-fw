@@ -28,37 +28,25 @@ make clean
 
 Use USART2 with STLINK to communicate with Board
 
-### To Read from SPI Flash
+### Download and plot a flight
+
+From the repository root, install the dependencies once in your Python environment.
 
 ```
- python flight_log.py download <COM PORT> <Binary File Output Name>
+python -m pip install -r requirements.txt
 ```
 
-Example:
+Close any serial monitor using the port. Supply the port and a new name without an extension.
 
 ```
- python flight_log.py download COM14 flight.bin
+python test/flight_log.py COM14 flight1
 ```
 
-### To Parse Binary into CSV
-
-```
- python flight_log.py download <Binary File Output Name> <CSV OUTPUT FILE NAME>
-```
-
-Example:
-
-```
-python flight_log.py parse flight.bin flight.csv
-```
-
-### To Plot a CSV
-
-Requires `matplotlib` and `pandas`. Writes `flight.png` next to the CSV, replacing any existing file, unless you pass an output name.
-
-```
-python plot_flight.py flight.csv [output.png] [--title "My title"]
-```
+This saves the raw dump as `flight1.bin`, verifies it, and writes `flight1.csv`,
+`flight1_imu2.csv` and `flight1.png`. With IMU 2 data it also writes
+`flight1_compare.png`. The command leaves the board log intact and refuses to
+overwrite existing files. Use a path like `logs/flight1` to choose an output folder.
+The serial speed is 1000000 baud.
 
 ### To Erase SPI Flash
 

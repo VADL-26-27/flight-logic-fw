@@ -167,7 +167,7 @@ void redLedInit(void) {
 
   GPIOA->PUPDR &= ~(3U << (12 * 2)); // no pull
 
-  GPIOA->BSRR = (1U << 12); // low = LED off
+  GPIOA->BSRR = (1U << 12); // high = LED ON
 }
 
 void greenLedInit(void) {
