@@ -1,9 +1,9 @@
-"""Download a LOG1 flight over USART2 and write a CSV and PNG."""
+"""Download a LOG1 flight over USART2 and save a binary backup, CSVs and PNGs."""
 
 import argparse
 import csv
-from datetime import datetime
 import math
+import re
 from pathlib import Path
 import re
 import struct
@@ -12,18 +12,36 @@ import tempfile
 import time
 import zlib
 
+try:
+    import matplotlib
+    import numpy as np
+    import pandas as pd
+    import serial
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+except ImportError as error:
+    sys.exit(f"{error}. Install dependencies with python -m pip install pyserial numpy pandas matplotlib")
+
 
 SECTOR_SIZE = 4096
 LOG_START = 0x1000
 LOG_SECTORS = (32 * 1024 * 1024 - LOG_START) // SECTOR_SIZE
 HEADER = struct.Struct("<4s5I")
 RECORD = struct.Struct("<I10fI")
+IMU2_RECORD = struct.Struct("<I3h")  # timestamp_ms + raw X/Y/Z (little-endian int16)
 CRC = struct.Struct("<I")
 FIELDS = (
     "timestamp_ms", "yaw", "pitch", "roll", "ax", "ay", "az", "pressure",
     "altitude", "velocity", "acceleration", "flight_state", "phase",
 )
 STATES = ("STANDBY", "LAUNCH", "DESCENT", "DEPLOYMENT", "LANDED")
+
+# IMU #2 (H3LIS331DL, +/-100 g): 12-bit left-justified, 49 mg per count.
+IMU2_FIELDS = ("timestamp_ms", "x_count", "y_count", "z_count", "ax_g", "ay_g", "az_g", "Flight Phase")
+IMU2_G_PER_COUNT = 0.049
+IMU2_PRELAUNCH_MAX = 800
+IMU2_BLOCK_MAX = 400
 
 
 def receive_dump(port, output):
@@ -60,65 +78,152 @@ def receive_dump(port, output):
             print(f"\r     ... {sectors} sectors", end="", flush=True)
 
 
-def parse_dump(source, output):
-    """Write the valid prefix to CSV and return (records, dropped).
+def decode_sector(sector):
+    """Validate one block. Returns (kind, index, count, info, payload_end) or raises ValueError."""
+    magic, kind, flight_id, index, count, info = HEADER.unpack_from(sector)
+    if magic != b"LOG1" or flight_id != LOG_START:
+        raise ValueError("invalid header")
+    if kind not in (1, 2, 3, 4, 5, 6):
+        raise ValueError("unexpected block type")
+    data_block, imu2_block = kind in (2, 3), kind in (5, 6)
+    if data_block and not 1 <= count <= 80:
+        raise ValueError("invalid record count")
+    if imu2_block and not 1 <= count <= IMU2_BLOCK_MAX:
+        raise ValueError("invalid IMU #2 record count")
+    record_size = RECORD.size if data_block else IMU2_RECORD.size if imu2_block else 0
+    payload_end = HEADER.size + count * record_size
+    expected_crc, = CRC.unpack_from(sector, payload_end)
+    if zlib.crc32(sector[:payload_end]) != expected_crc:
+        raise ValueError("CRC mismatch")
+    return kind, index, count, info, payload_end
 
+
+def note_rewind(stream, last, first, row, phase, state=""):
+    """Report an MCU reset: timestamp_ms counts from boot, so a rewind means the board rebooted."""
+    print(f"RESET DETECTED ({stream}): timestamp went {last} -> {first} ms at record {row} "
+          f"({phase}{', ' + state if state else ''}); the board rebooted and resumed here.")
+
+
+def parse_dump(source, output, imu2_output):
+    """Write the valid prefix to CSV and return (records, dropped, imu2_records).
+
+    IMU #1 rows go to output, IMU #2 rows to imu2_output.
     A missing or invalid footer raises ValueError after writing that prefix.
+
+    A flight that was interrupted by an MCU reset and resumed is accepted. After a
+    resume the log has no second HEADER, block numbers carry on from the last block
+    before the reset, and timestamp_ms restarts from the new boot. The pre-launch
+    data still in RAM at the reset is lost, so the ground records may be fewer than
+    the HEADER promised. A block cut off by the reset (bad CRC) is skipped.
     """
     writer = csv.writer(output)
     writer.writerow(FIELDS)
+    imu2_writer = csv.writer(imu2_output)
+    imu2_writer.writerow(IMU2_FIELDS)
     sequence = ground_records = total_records = 0
-    expected_ground = None
-    seen_flight = False
-    last_timestamp = None
+    imu2_ground_records = imu2_records = 0
+    expected_ground = expected_imu2_ground = None
+    seen_flight = seen_imu2_flight = False
+    resumed = False
+    torn = None  # (sector number, error, IMU #1 records the firmware counted in it)
+    torn_records = 0
+    last_ts = last_ts2 = None
 
+    sector_number = -1
     while sector := source.read(SECTOR_SIZE):
+        sector_number += 1
         if len(sector) != SECTOR_SIZE:
-            raise ValueError(f"truncated sector {sequence}")
+            raise ValueError(f"truncated sector {sector_number}")
         if sector == b"\xff" * SECTOR_SIZE:
             break
-        magic, kind, flight_id, index, count, info = HEADER.unpack_from(sector)
-        if magic != b"LOG1" or flight_id != LOG_START or index != sequence:
-            raise ValueError(f"invalid header or sequence in sector {sequence}")
-        if kind not in (1, 2, 3, 4) or (sequence == 0) != (kind == 1):
-            raise ValueError(f"unexpected block type in sector {sequence}")
+        try:
+            kind, index, count, info, payload_end = decode_sector(sector)
+        except ValueError as error:
+            if torn is not None or sequence == 0:
+                raise ValueError(f"{error} in sector {sector_number}") from None
+            # Possibly a write cut off by a reset: the firmware skips this sector
+            # and carries on, so accept it only if a valid block follows.
+            magic, tkind, _, _, tcount, _ = HEADER.unpack_from(sector)
+            counted = tcount if magic == b"LOG1" and tkind in (2, 3) and 1 <= tcount <= 80 else 0
+            torn = (sector_number, error, counted)
+            continue
 
-        data_block = kind in (2, 3)
-        if data_block and not 1 <= count <= 80:
-            raise ValueError(f"invalid record count in sector {sequence}")
-        payload_end = HEADER.size + (count * RECORD.size if data_block else 0)
-        expected_crc, = CRC.unpack_from(sector, payload_end)
-        if zlib.crc32(sector[:payload_end]) != expected_crc:
-            raise ValueError(f"CRC mismatch in sector {sequence}")
+        if torn is not None:
+            # The next valid block follows the skipped one, or its sequence number
+            # (if the cut-off block's own header was already unreadable).
+            if index not in (sequence, sequence + 1):
+                raise ValueError(f"{torn[1]} in sector {torn[0]}")
+            print(f"TORN SECTOR {torn[0]} skipped: {torn[1]}; the write was interrupted by a reset.")
+            torn_records += torn[2]
+            resumed = True
+            sequence, torn = index, None
+        elif index != sequence:
+            raise ValueError(f"invalid header or sequence in sector {sector_number}")
+        if (sequence == 0) != (kind == 1):
+            raise ValueError(f"unexpected block type in sector {sector_number}")
 
         if kind == 1:
-            if count != 0 or info > 3000:
+            # count = IMU #2 pre-launch samples (0 in logs from before IMU #2).
+            if count > IMU2_PRELAUNCH_MAX or info > 3000:
                 raise ValueError("invalid prelaunch record count")
             expected_ground = info
+            expected_imu2_ground = count
         elif kind == 4:
-            if count != total_records or ground_records != expected_ground:
+            if count != total_records + torn_records:
                 raise ValueError("footer record count does not match the log")
-            return total_records, info
-        else:
-            if kind == 2:
-                if seen_flight or ground_records + count > expected_ground:
-                    raise ValueError(f"unexpected ground records in sector {sequence}")
-                ground_records += count
+            if not resumed and ground_records != expected_ground:
+                raise ValueError("footer record count does not match the log")
+            if not resumed and imu2_ground_records != expected_imu2_ground:
+                raise ValueError("IMU #2 prelaunch count does not match the header")
+            if resumed:
+                print(f"Resumed log: {ground_records}/{expected_ground} IMU #1 and "
+                      f"{imu2_ground_records}/{expected_imu2_ground} IMU #2 pre-launch records "
+                      "survived; the rest were in RAM when the board reset.")
+            return total_records, info, imu2_records
+        elif kind in (5, 6):
+            rows = list(IMU2_RECORD.iter_unpack(sector[HEADER.size:payload_end]))
+            phase = "ground" if kind == 5 else "flight"
+            for n, row in enumerate(rows):
+                if last_ts2 is not None and row[0] < last_ts2:
+                    resumed = True
+                    note_rewind("IMU #2", last_ts2, row[0], imu2_records + n + 1, phase)
+                last_ts2 = row[0]
+            if kind == 5:
+                if seen_imu2_flight or imu2_ground_records + count > expected_imu2_ground:
+                    raise ValueError(f"unexpected IMU #2 ground records in sector {sector_number}")
+                imu2_ground_records += count
             else:
-                if ground_records != expected_ground:
-                    raise ValueError("flight data starts before all ground records")
-                seen_flight = True
-            phase = "ground" if kind == 2 else "flight"
+                if imu2_ground_records != expected_imu2_ground and not resumed:
+                    raise ValueError("IMU #2 flight data starts before all ground records")
+                seen_imu2_flight = True
+            for timestamp, x, y, z in rows:
+                imu2_writer.writerow((
+                    timestamp, x, y, z,
+                    round((x >> 4) * IMU2_G_PER_COUNT, 3),
+                    round((y >> 4) * IMU2_G_PER_COUNT, 3),
+                    round((z >> 4) * IMU2_G_PER_COUNT, 3),
+                    phase,
+                ))
+            imu2_records += count
+        else:
             records = list(RECORD.iter_unpack(sector[HEADER.size:payload_end]))
             if any(row[-1] >= len(STATES) for row in records):
-                raise ValueError(f"invalid flight state in sector {sequence}")
-            for i, (*values, state) in enumerate(records):
-                if last_timestamp is not None and values[0] < last_timestamp:
-                    # timestamp_ms counts from boot, so a rewind means the MCU reset.
-                    print(f"TIMESTAMP REWIND: timestamp went {last_timestamp} -> {values[0]} ms "
-                          f"at record {total_records + i + 1} ({phase}, {STATES[state]}); "
-                          "possible reboot or timer rollover.")
-                last_timestamp = values[0]
+                raise ValueError(f"invalid flight state in sector {sector_number}")
+            phase = "ground" if kind == 2 else "flight"
+            for n, (*values, state) in enumerate(records):
+                if last_ts is not None and values[0] < last_ts:
+                    resumed = True
+                    note_rewind("IMU #1", last_ts, values[0], total_records + n + 1, phase, STATES[state])
+                last_ts = values[0]
+            if kind == 2:
+                if seen_flight or ground_records + count > expected_ground:
+                    raise ValueError(f"unexpected ground records in sector {sector_number}")
+                ground_records += count
+            else:
+                if ground_records != expected_ground and not resumed:
+                    raise ValueError("flight data starts before all ground records")
+                seen_flight = True
+            for *values, state in records:
                 writer.writerow((*values, STATES[state], phase))
             total_records += count
         sequence += 1
@@ -126,81 +231,11 @@ def parse_dump(source, output):
     raise ValueError(f"no valid completion footer; recovered {total_records} records")
 
 
-def log_command(port, text):
-    """Send one LOG command and return the board's one-line "LOG ..." reply."""
-    port.reset_input_buffer()
-    port.write(text.encode() + b"\n")
-    for _ in range(6):
-        line = port.readline().decode(errors="replace").strip()
-        if line.startswith("LOG "):
-            return line
-    raise ValueError(f"no reply to {text}; check the port and that the board is powered")
-
-
-def wait_for_status(port, wanted, timeout):
-    """Poll LOG STATUS until it equals wanted (or is not a transient status)."""
-    deadline = time.monotonic() + timeout
-    status = log_command(port, "LOG STATUS")
-    while status in ("LOG CHECKING", "LOG CLEARING") and status != wanted:
-        if time.monotonic() > deadline:
-            raise ValueError(f"timed out waiting for the board ({status})")
-        print(".", end="", flush=True)  # still working: show it is not hung
-        time.sleep(1)
-        status = log_command(port, "LOG STATUS")
-    if status != "LOG CHECKING":
-        print()
-    return status
-
-
-def preflight(port, backup_dir, force):
-    """Save and verify the old log, erase it, and confirm the board is ready to fly."""
-    print("1/4  Checking log status ...")
-    status = wait_for_status(port, None, 30)
-    print(f"     {status}")
-    if status == "LOG RECORDING":
-        raise ValueError("board is recording a flight; power-cycle it on the ground and run again")
-
-    if status == "LOG READY":
-        print("Log is already empty and ready to record.")
-        return
-    else:
-        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        backup_dir.mkdir(parents=True, exist_ok=True)
-        raw, table = backup_dir / f"{stamp}.bin", backup_dir / f"{stamp}.csv"
-        print(f"2/4  Saving the old log to {raw} ...")
-        with raw.open("xb") as output:
-            sectors = receive_dump(port, output)
-        print(f"\r     Saved {sectors} sectors.            \n     Verifying ...")
-        time.sleep(0.5)
-        try:
-            with raw.open("rb") as source, table.open("x", encoding="utf-8", newline="") as output:
-                count, dropped = parse_dump(source, output)
-            print(f"     Verified {count} records ({dropped} dropped) -> {table}")
-        except ValueError as error:
-            if not force:
-                raise ValueError(
-                    f"the saved log did not verify ({error}). NOT erasing. Raw dump kept at {raw}; "
-                    "re-run with --force to erase anyway") from None
-            print(f"     WARNING: {error}. Erasing anyway because of --force.")
-
-    print("3/4  Erasing the log ...")
-    reply = log_command(port, "LOG CLEAR")
-    if reply != "LOG CLEARING":
-        raise ValueError(f"board refused LOG CLEAR ({reply}); it must be on the ground (STANDBY)")
-    status = wait_for_status(port, "LOG READY", 180)
-    if status != "LOG READY":
-        raise ValueError(f"erase did not complete ({status})")
-    print("4/4  Final check ...")
-    status = log_command(port, "LOG STATUS")
-    print(f"     {status}")
-    if status != "LOG READY":
-        raise ValueError(f"NOT READY: board says {status}")
-    print("\nPREFLIGHT OK - log is empty and ready to record.")
 SURFACE, INK, INK2, MUTED = "#fcfcfb", "#0b0b0b", "#52514e", "#898781"
 GRID, AXIS, BAND = "#e1e0d9", "#c3c2b7", "#f0efec"
 S1, S2, S3 = "#2a78d6", "#eb6834", "#1baf7a"
 PANELS = (
-    ("Altitude (ft)", 2.0),
+    ("Altitude (ft, filtered)", 2.0),
     ("Vertical velocity (ft/s, filtered)", 1.5),
     ("Vertical acceleration (g, filtered)", 1.3),
     ("Body acceleration (m/s²)", 1.5),
@@ -208,24 +243,14 @@ PANELS = (
     ("Barometric pressure (kPa)", 1.1),
 )
 BOOST_WINDOW_S = 5  # the boost peak is searched for before this time
+RESET_SETTLE_S = 1.0  # time right after a reset is ignored when picking peak values
+LANDING_SPIKE_MIN_G = 2.0  # smaller landing readings are noise, so no callout
 LANDING_HEIGHT_FT = 50  # the landing spike is searched for this close to the ground
 
 
-def barometric_altitude(pressure, altitude, np):
-    valid = np.isfinite(pressure) & (pressure > 0)
-    reference = pressure[valid & np.isfinite(altitude)]
-    if reference.empty:
-        return None
-
-    # The firmware's startup pressure may predate the saved log.
-    # Align the barometric trace to the filtered altitude at the reference sample.
-    p0 = reference.iloc[0]
-    offset = altitude.loc[reference.index[0]]
-    return offset + 44330.0 * 3.28084 * (1.0 - (pressure.where(valid) / p0) ** 0.190295)
-
-
-def break_at_wraps(values, np):
+def break_at_wraps(values):
     """Break the line at +/-180 degree wraps so it doesn't draw vertical streaks."""
+
     v = values.to_numpy(dtype=float).copy()
     v[np.r_[False, np.abs(np.diff(v)) > 180]] = np.nan
     return v
@@ -254,11 +279,54 @@ def callout(ax, x, y, text, dx, dy, ha="left"):
     ax.plot([x], [y], "o", ms=6, color=S1, mec=SURFACE, mew=1.5, zorder=5)
 
 
-def plot_flight(d, title, output, plt, np):
+def find_resets(timestamps):
+    """Row indices where timestamp_ms rewinds, i.e. the MCU reset (it counts from boot)."""
+
+    ts = np.asarray(timestamps, dtype=np.int64)
+    return [int(i) for i in np.flatnonzero(np.diff(ts) < 0) + 1]
+
+
+def stitch_resets(*frames):
+    """Make timestamp_ms continuous across MCU resets, for one or both IMU frames.
+
+    After a reset both IMUs restart on the same boot clock, so each reset gets ONE
+    offset shared by every frame: the first post-reset sample (of either IMU) lands
+    one sample step after the last pre-reset sample (of either IMU). That keeps IMU 1
+    and IMU 2 aligned with each other on both sides of the reset. The real power-off
+    time is not in the log, so that gap is closed. Frames may be None.
+    Returns (stitched frames, stitched times in ms of each reset).
+    """
+    raws = [None if f is None else f.timestamp_ms.to_numpy(dtype=np.int64) for f in frames]
+    breaks = [[] if r is None else find_resets(r) for r in raws]
+    outs = [None if r is None else r.copy() for r in raws]
+    steps = [int(np.median(np.diff(r)[np.diff(r) > 0])) for r in raws
+             if r is not None and (np.diff(r) > 0).any()]
+    step = max(steps) if steps else 10
+    reset_ms = []
+    for k in range(max((len(b) for b in breaks), default=0)):
+        have = [i for i, b in enumerate(breaks) if len(b) > k]
+        last_before = max(int(outs[i][breaks[i][k] - 1]) for i in have)
+        first_after = min(int(raws[i][breaks[i][k]]) for i in have)
+        offset = last_before + step - first_after
+        for i in have:
+            end = breaks[i][k + 1] if len(breaks[i]) > k + 1 else len(raws[i])
+            outs[i][breaks[i][k]:end] = raws[i][breaks[i][k]:end] + offset
+        reset_ms.append(first_after + offset)
+    stitched = tuple(None if f is None else f.reset_index(drop=True).assign(timestamp_ms=o)
+                     for f, o in zip(frames, outs))
+    return stitched, reset_ms
+
+
+def plot_flight(d, title, output, d2=None):
+    """d2 (IMU #2) is only used so both plots stitch resets with the same offsets."""
+
+    (d, _), reset_ms = stitch_resets(d, d2)
     launch = d.loc[d.flight_state == "LAUNCH", "timestamp_ms"]
     if launch.empty:
         raise ValueError("log never reaches LAUNCH, so it has no T=0 to plot against")
     d = d.assign(t=(d.timestamp_ms - launch.iloc[0]) / 1000.0)
+    resets = [(r - launch.iloc[0]) / 1000.0 for r in reset_ms]  # seconds since launch
+
 
     plt.rcParams.update({
         "font.family": "sans-serif",
@@ -293,60 +361,153 @@ def plot_flight(d, title, output, plt, np):
         ax.set_xlim(xmin, xmax)
 
     ax_alt, ax_vel, ax_acc, ax_body, ax_att, ax_p = axes
-    baro = barometric_altitude(d.pressure, d.altitude, np)
-    ax_alt.plot(d.t, d.altitude, color=S1, lw=2, label="Filtered", zorder=3)
-    if baro is not None:
-        ax_alt.plot(d.t, baro, color=S2, lw=1.2, ls="--", label="From pressure")
-        ax_alt.legend(loc="upper left", frameon=False)
+
+    # Mark each MCU reset (the power-off gap itself is not in the log).
+    for t in resets:
+        for ax in axes:
+            ax.axvline(t, color=S2, lw=1.4, ls="--", zorder=3)
+        state = d.flight_state[(d.t - t).abs().idxmin()]
+        print(f"Reset at T+{t:.1f} s ({state}): time stitched across the reset; power-off gap not shown.")
+    ax_alt.plot(d.t, d.altitude, color=S1, lw=2)
     # Headroom so the apogee callout clears the state names above the panel.
-    lo, hi = ax_alt.get_ylim()
-    ax_alt.set_ylim(top=hi + 0.078 * (hi - lo))
+    ax_alt.set_ylim(top=d.altitude.max() + 0.128 * np.ptp(d.altitude))
     ax_vel.plot(d.t, d.velocity, color=S1, lw=1.6)
     ax_acc.plot(d.t, d.acceleration, color=S1, lw=1.1)
     ax_p.plot(d.t, d.pressure, color=S1, lw=1.6)
     for c, col in (("ax", S1), ("ay", S2), ("az", S3)):
         ax_body.plot(d.t, d[c], color=col, lw=0.9, alpha=0.95)
     for c, col in (("yaw", S1), ("pitch", S2), ("roll", S3)):
-        ax_att.plot(d.t, break_at_wraps(d[c], np), color=col, lw=1.1)
+        ax_att.plot(d.t, break_at_wraps(d[c]), color=col, lw=1.1)
     ax_att.set_yticks([-180, -90, 0, 90, 180])
 
     # Selective direct labels: the handful of values people read this chart for.
-    i = d.altitude.idxmax()
+    # Only look after launch, and skip the first moments after each reset, where
+    # the restarted filter produces a transient that is not real flight data.
+    keep = (d.t >= 0).to_numpy().copy()
+    for t in resets:
+        keep &= ~((d.t >= t) & (d.t < t + RESET_SETTLE_S)).to_numpy()
+    m = d[keep]
+    i = m.altitude.idxmax()
     callout(ax_alt, d.t[i], d.altitude[i], f"Apogee {d.altitude[i]:,.0f} ft at T+{d.t[i]:.1f} s", 16, 2)
-    i = d.velocity.idxmax()
+    i = m.velocity.idxmax()
     callout(ax_vel, d.t[i], d.velocity[i], f"Peak {d.velocity[i]:.0f} ft/s at T+{d.t[i]:.1f} s", 16, -2)
-    i = d.velocity.idxmin()
+    i = m.velocity.idxmin()
     callout(ax_vel, d.t[i], d.velocity[i], f"Descent peak −{abs(d.velocity[i]):.0f} ft/s", 0, 26, ha="center")
-    i = d[(d.t >= 0) & (d.t < BOOST_WINDOW_S)].acceleration.idxmax()
+    i = m[m.t < BOOST_WINDOW_S].acceleration.idxmax()
     callout(ax_acc, d.t[i], d.acceleration[i], f"Boost {d.acceleration[i]:.1f} g", -14, 0, ha="right")
     if (d.flight_state == "LANDED").any():  # otherwise the log has no touchdown to label
-        landing = d[d.flight_state.isin(("DEPLOYMENT", "LANDED"))
-                    & (d.altitude < d.altitude.iloc[-1] + LANDING_HEIGHT_FT)]
-        i = landing.acceleration.idxmax()
-        callout(ax_acc, d.t[i], d.acceleration[i], f"Landing spike {d.acceleration[i]:.1f} g", -14, 0, ha="right")
+        landing = m[m.flight_state.isin(("DEPLOYMENT", "LANDED"))
+                    & (m.altitude < d.altitude.iloc[-1] + LANDING_HEIGHT_FT)]
+        if not landing.empty:
+            i = landing.acceleration.idxmax()
+            if d.acceleration[i] >= LANDING_SPIKE_MIN_G:  # skip a "spike" that is just noise
+                callout(ax_acc, d.t[i], d.acceleration[i], f"Landing spike {d.acceleration[i]:.1f} g", -14, 0, ha="right")
 
     for ax, cols in ((ax_body, (("ax", S1), ("ay", S2), ("az", S3))),
                      (ax_att, (("yaw", S1), ("pitch", S2), ("roll", S3)))):
         end_labels(ax, [(c, d[c].iloc[-1], col) for c, col in cols])
 
     # State names in a strip above the first panel, with launch as T=0.
-    for s in spans.itertuples():
-        if s.t1 - s.t0 < 1:  # too short to centre a name in, e.g. the final LANDED sample
-            x, ha = s.t0 + 0.4, "left"
+    # Runs of states too short to centre a name in (e.g. DEPLOYMENT then LANDED
+    # right at the end) share one label so they cannot print on top of each other.
+    rows = list(spans.itertuples())
+    labels, k = [], 0
+    while k < len(rows):
+        s = rows[k]
+        if s.t1 - s.t0 >= 1:
+            x, ha, text = (s.t0 + s.t1) / 2, "center", s.state
+            k += 1
         else:
-            x, ha = (s.t0 + s.t1) / 2, "center"
-        ax_alt.text(x, 1.17, s.state, transform=ax_alt.get_xaxis_transform(), ha=ha,
-                    va="bottom", fontsize=9, color=INK2, fontweight="bold")
+            run = [s]
+            while k + len(run) < len(rows) and rows[k + len(run)].t1 - rows[k + len(run)].t0 < 1:
+                run.append(rows[k + len(run)])
+            k += len(run)
+            text = " / ".join(r.state for r in run)
+            if k == len(rows):  # run reaches the end of the log: right-align inside the axes
+                x, ha = xmax, "right"
+            else:
+                x, ha = s.t0, "left"
+        labels.append(ax_alt.text(x, 1.17, text, transform=ax_alt.get_xaxis_transform(), ha=ha,
+                                  va="bottom", fontsize=9, color=INK2, fontweight="bold"))
+    for t in resets:
+        labels.append(ax_alt.text(t, 1.17, "RESET", transform=ax_alt.get_xaxis_transform(),
+                                  ha="center", va="bottom", fontsize=9, color=S2, fontweight="bold"))
+    # Nudge any label that would print on top of another up to a new row.
+    renderer = fig.canvas.get_renderer()
+    placed = []
+    for t in labels:
+        y = 1.17
+        while any(t.get_window_extent(renderer).expanded(1.05, 1.1).overlaps(b) for b in placed):
+            y += 0.13
+            t.set_y(y)
+        placed.append(t.get_window_extent(renderer))
 
     ax_p.set_xlabel("Time since launch detection (s)", color=INK2)
     ax_p.set_xticks(np.arange(math.ceil(xmin / 10) * 10, xmax, 10))
     fig.text(0.07, 0.968, title, ha="left", va="center", fontsize=16, fontweight="bold", color=INK)
     fig.subplots_adjust(left=0.07, right=0.93, top=0.91, bottom=0.05)
-    try:
-        with output.open("xb") as image:
-            fig.savefig(image, format="png", dpi=170)
-    finally:
-        plt.close(fig)
+    fig.savefig(output, dpi=170)
+    plt.close(fig)
+
+
+def imu2_vertical(d2, launch_ms):
+    """Return IMU #2's acceleration (g) along the vertical axis vs time since launch.
+
+    The vertical axis is whichever axis reads the largest |mean| on the pad
+    (pre-launch samples, ~1 g), signed so that up is positive. The pad mean is subtracted so it
+    reads 0 at rest, like IMU 1's vertical acceleration.
+    """
+
+    d2 = d2.sort_values("timestamp_ms").reset_index(drop=True)
+    ground = d2[d2["Flight Phase"] == "ground"]
+    if ground.empty:
+        raise ValueError("IMU #2 has no pre-launch samples to pick the vertical axis from")
+    means = ground[["ax_g", "ay_g", "az_g"]].mean()
+    axis = means.abs().idxmax()
+    sign = 1.0 if means[axis] >= 0 else -1.0
+    return pd.DataFrame({"t": (d2.timestamp_ms - launch_ms) / 1000.0,
+                         "acceleration": sign * (d2[axis] - means[axis])}), axis
+
+
+def plot_comparison(d1, d2, title, output):
+    """IMU 1 altitude and velocity, plus vertical acceleration from both IMUs."""
+
+    (d1, d2), reset_ms = stitch_resets(d1, d2)  # same offsets as plot_flight
+    launch = d1.loc[d1.flight_state == "LAUNCH", "timestamp_ms"]
+    if launch.empty:
+        raise ValueError("log never reaches LAUNCH, so it has no T=0 to plot against")
+    t1 = (d1.timestamp_ms - launch.iloc[0]) / 1000.0
+    v2, axis = imu2_vertical(d2, launch.iloc[0])
+
+    fig, axes = plt.subplots(3, 1, sharex=True, figsize=(12, 10),
+                             gridspec_kw={"hspace": 0.28}, facecolor=SURFACE)
+    for ax, (name, y1) in zip(axes, (("Altitude (ft, IMU 1)", d1.altitude),
+                                     ("Vertical velocity (ft/s, IMU 1)", d1.velocity),
+                                     ("Vertical acceleration (g)", d1.acceleration))):
+        ax.set_facecolor(SURFACE)
+        ax.plot(t1, y1, color=S1, lw=1.6, label="IMU 1 (filtered)")
+        ax.set_title(name, loc="left", fontsize=11, color=INK, fontweight="bold")
+        ax.grid(axis="y", color=GRID, lw=0.7)
+        for side in ("top", "right", "left"):
+            ax.spines[side].set_visible(False)
+        ax.tick_params(length=0)
+    axes[2].plot(v2.t, v2.acceleration, color=S2, lw=1.0, alpha=0.9,
+                 label=f"IMU 2 ({axis[:2]} axis, pad offset removed)")
+    for r in reset_ms:  # MCU reset: both IMUs restart here (the power-off gap is not in the log)
+        for ax in axes:
+            ax.axvline((r - launch.iloc[0]) / 1000.0, color=S2, lw=1.4, ls="--", zorder=3)
+    if reset_ms:
+        axes[0].text((reset_ms[0] - launch.iloc[0]) / 1000.0, 1.02, "RESET",
+                     transform=axes[0].get_xaxis_transform(), ha="center", va="bottom",
+                     fontsize=9, color=S2, fontweight="bold")
+    axes[2].legend(loc="upper right", frameon=False)
+    axes[-1].set_xlabel("Time since launch detection (s)", color=INK2)
+    # Zoom to the log from just before launch to the end of IMU 1 data.
+    axes[-1].set_xlim(max(t1.min(), -5), t1.max())
+    fig.suptitle(title, x=0.07, ha="left", fontsize=16, fontweight="bold", color=INK)
+    fig.subplots_adjust(left=0.07, right=0.97, top=0.92, bottom=0.07)
+    fig.savefig(output, dpi=150)
+    plt.close(fig)
 
 
 def default_title(path):
@@ -354,68 +515,59 @@ def default_title(path):
     return f"Flight {match[1]} telemetry" if match else f"{path.stem} telemetry"
 
 
+def write_plots(csv1, output, title=None):
+
+    title = title or default_title(csv1)
+    csv2 = csv1.with_name(f"{csv1.stem}_imu2{csv1.suffix}")
+    d1 = pd.read_csv(csv1)
+    d2 = pd.read_csv(csv2) if csv2.exists() else None
+    if d2 is not None and d2.empty:
+        d2 = None
+    plot_flight(d1, title, output, d2)
+    print(f"Wrote {output}")
+    if d2 is not None:
+        compare = output.with_name(f"{output.stem}_compare{output.suffix}")
+        plot_comparison(d1, d2, f"{title}: IMU 1 vs IMU 2", compare)
+        print(f"Wrote {compare}")
+
+
+def export_flight(port_name, base):
+    raw = Path(f"{base}.bin")
+    csv1, csv2 = Path(f"{base}.csv"), Path(f"{base}_imu2.csv")
+    png = Path(f"{base}.png")
+    if not base.name or base.is_dir():
+        raise ValueError("Provide a flight name, optionally including a directory")
+    for path in (raw, csv1, csv2, png, Path(f"{base}_compare.png")):
+        if path.exists():
+            raise FileExistsError(f"{path} already exists. Choose a different flight name.")
+    base.parent.mkdir(parents=True, exist_ok=True)
+
+    with serial.Serial(port_name, 1_000_000, timeout=1.5, write_timeout=2) as port:
+        with raw.open("xb") as output:
+            sectors = receive_dump(port, output)
+    print(f"\nDownloaded {sectors} sectors to {raw}.")
+
+    with (
+        raw.open("rb") as source,
+        csv1.open("x", encoding="utf-8", newline="") as o1,
+        csv2.open("x", encoding="utf-8", newline="") as o2,
+    ):
+        count, dropped, imu2_count = parse_dump(source, o1, o2)
+    print(f"Verified {count} IMU #1 records ({dropped} dropped) -> {csv1}")
+    print(f"Verified {imu2_count} IMU #2 samples -> {csv2}")
+    write_plots(csv1, png)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    commands = parser.add_subparsers(dest="command", required=True)
-    download = commands.add_parser("download", help="save a raw dump")
-    parse = commands.add_parser("parse", help="verify a raw dump and write CSV")
-    pre = commands.add_parser("preflight", help="back up and verify the log before clearing it")
-    capture = commands.add_parser("capture", help="download, verify, and write CSV and PNG")
-    for command in (capture, download, pre):
-        command.add_argument("port")
-        command.add_argument("--baud", type=int, choices=(1000000, 500000), default=1000000)
-    parse.add_argument("input", type=Path)
-    for command in (capture, parse, download):
-        command.add_argument("output", type=Path)
-    capture.add_argument("--title")
-    pre.add_argument("--dir", type=Path, default=Path("flight_backups"))
-    pre.add_argument("--force", action="store_true", help="clear even after backup verification fails")
-    argv = sys.argv[1:]
-    if argv and not argv[0].startswith("-") and argv[0] not in commands.choices:
-        argv.insert(0, "capture")
-    args = parser.parse_args(argv)
-
+    parser.add_argument("port", help="serial port, e.g. COM14")
+    parser.add_argument("name", type=Path, help="output name without extension")
+    args = parser.parse_args()
     try:
-        if args.command in ("parse", "capture") and args.output.suffix.lower() != ".csv":
-            parser.error("output must have a .csv extension")
-        if args.command == "capture":
-            import matplotlib
-            matplotlib.use("Agg")
-            import matplotlib.pyplot as plt
-            import numpy as np
-            import pandas as pd
-            image = args.output.with_suffix(".png")
-            for path in (args.output, image):
-                if path.exists() or path.is_symlink():
-                    raise FileExistsError(f"{path} already exists")
-
-        if args.command == "parse":
-            with args.input.open("rb") as source, args.output.open("x", newline="", encoding="utf-8") as out:
-                count, dropped = parse_dump(source, out)
-        else:
-            import serial
-            with serial.Serial(args.port, args.baud, timeout=1.5, write_timeout=2) as port:
-                if args.command == "preflight":
-                    preflight(port, args.dir, args.force)
-                    return 0
-                if args.command == "download":
-                    with args.output.open("xb") as out:
-                        sectors = receive_dump(port, out)
-                    print(f"Wrote {sectors} sectors to {args.output}")
-                    return 0
-                with tempfile.TemporaryFile() as source:
-                    receive_dump(port, source)
-                    source.seek(0)
-                    with args.output.open("x", newline="", encoding="utf-8") as out:
-                        count, dropped = parse_dump(source, out)
-        print(f"Wrote {args.output}. Verified {count} records ({dropped} dropped).")
-        if args.command == "capture":
-            plot_flight(pd.read_csv(args.output), args.title or default_title(args.output), image, plt, np)
-            print(f"Wrote {image}")
-    except (ImportError, OSError, ValueError) as error:
-        parser.exit(1, f"{error}. Any output already written was preserved.\n")
+        export_flight(args.port, args.name)
+    except (OSError, ValueError) as error:
+        print(f"Export failed: {error}", file=sys.stderr)
+        return 1
     return 0
 
 

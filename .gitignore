@@ -2,8 +2,9 @@ build/
 .vscode/
 .~*
 flight_backups/
-*.bin
 *.csv
-outputs/
 *.png
+*.bin
 .DS_Store
+__pycache__/
+data/

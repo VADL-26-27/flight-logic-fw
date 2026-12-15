@@ -172,8 +172,8 @@ static void decide_resume(const IMUPacket *live) {
   vn_kf_resume(kalman_filter, ground_kpa, h_m, velocity_ft / FT_PER_M);
 
   /* Reset under canopy near the ground (backup flag or power loss): treat as
-   * landed. Needs a live IMU reading; without one stay in DEPLOYMENT
-   * until IMU updates resume. The power-loss case relies on the log being
+   * landed. Needs a live IMU reading; without one stay in DEPLOYMENT until IMU updates resume. 
+   * The power-loss case relies on the log being
    * cleared between flights; see the note in the power-loss branch above. */
   if (resume_state == DEPLOYMENT && live_kpa != NULL &&
       h_m * FT_PER_M < RESUME_LANDED_AGL_FT) {
@@ -194,10 +194,24 @@ static void decide_resume(const IMUPacket *live) {
 
   *flight_state = deploy_now ? DEPLOYMENT : resume_state;
   *max_altitude = max_alt_ft;
-  oscillate = 1;
+  
+  switch (*flight_state) {
+  case LAUNCH:
+    oscillate = (1U << 0);
+    break;
+  case DESCENT:
+    oscillate = (1U << 1);
+    break;
+  case DEPLOYMENT:
+    oscillate = (1U << 2);
+    break;
+  default:
+    oscillate = 0;
+    break;
+  }
   resumed_flight = true;
   /* Save DEPLOYMENT before firing, so a brownout from the charges resumes
-   * in DEPLOYMENT without repeating the primary attempt. */
+   * in DEPLOYMENT without repeating the primary attempt*/
   set_in_flight(true);
   if (deploy_now)
     FlightState_Deploy(flight_state);
@@ -227,6 +241,7 @@ void rfm_wait_for_log_scan(void) {
          (uint32_t)(now_ms() - boot_ms) < LOGGER_BOOT_TIMEOUT_MS) {
     spi_poll(&spi1);
     flash_poll(&flash);
+    imu2_poll(&imu2); /* Keep the shared bus serviced; samples dropped. */
     logger_poll(); /* Runs the log scan once the probe finishes. */
   }
   boot_ms = now_ms();
@@ -265,5 +280,7 @@ void rfm_poll(void) {
   if (logger_get_resume_info(&late))
     logger_set_resume(false);
 }
+
+bool rfm_resume_pending(void) { return resume_pending; }
 
 void rfm_clear_in_flight(void) { set_in_flight(false); }

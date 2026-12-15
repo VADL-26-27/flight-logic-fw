@@ -50,6 +50,10 @@ void rfm_track(State previous);
 /* Call once per main loop pass. Decides without the IMU after a timeout. */
 void rfm_poll(void);
 
+/* True from rfm_wait_for_log_scan() until the resume decision is made. IMU #2
+ * samples taken in this window are dropped by main. */
+bool rfm_resume_pending(void);
+
 /* Clear the in-flight flag (e.g. after LOG CLEAR). */
 void rfm_clear_in_flight(void);
 

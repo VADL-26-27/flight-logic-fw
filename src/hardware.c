@@ -13,15 +13,13 @@ static bool wait_register(volatile uint32_t *reg, uint32_t mask,
   return true;
 }
 
+
 void led0Init(void) {
-  GPIOA->MODER &= ~(3U << (0 * 2));
-  GPIOA->MODER |= (1U << (0 * 2)); // output
-
-  GPIOA->OTYPER &= ~(1U << 0); // push-pull
-
-  GPIOA->PUPDR &= ~(3U << (0 * 2)); // no pull
-
-  GPIOA->BSRR = (1U << 0); // high = LED off
+  GPIOA->MODER &= ~(3U << (1 * 2));
+  GPIOA->MODER |= (1U << (1 * 2)); // output
+  GPIOA->OTYPER &= ~(1U << 1);     // push-pull
+  GPIOA->PUPDR &= ~(3U << (1 * 2)); // no pull
+  GPIOA->BSRR = (1U << 1);          // high = LED off
 }
 
 void timer_init(void) {
@@ -93,12 +91,15 @@ void clock_init(void) {
   SystemCoreClockUpdate();
 }
 
+//PC14 and 15 (15 only on ground) for buck converter (power), 
+//latch 1 = PB13 (petal 1) and latch 2 = PB7 (petal 2), latch 3 = PA8 (parachute detachment)
 void latch_init(void) {
+
   // Set PA8 (Latch_SW3) to low
   GPIOA->BSRR = (1U << (8 + 16));
 
-  // Set PB4 (Latch_SW1) and PB5 (Latch_SW2) to low
-  GPIOB->BSRR = (1U << (4 + 16)) | (1U << (5 + 16));
+  // Set PB13 (Latch_SW1) and PB7 (Latch_SW2) to low
+  GPIOB->BSRR = (1U << (13 + 16)) | (1U << (7 + 16));
 
   // Push-Pull Output Type
   GPIOA->OTYPER &= ~(1U << 8);
@@ -120,6 +121,32 @@ void latch_init(void) {
   GPIOB->MODER |= ((1U << (2 * 4)) | (1U << (2 * 5)));
 }
 
+void enable_12V_latch(void) {
+  GPIOC->BSRR = (1U << (15 + 16));
+  GPIOC->OTYPER &= ~(1U << 15);
+  GPIOC->PUPDR &= ~(3U << (2 * 15));
+  GPIOC->OSPEEDR &= ~(3U << (2 * 15));
+
+  GPIOC->MODER &= ~(3U << (2 * 15));
+  GPIOC->MODER |= (1U << (2 * 15));
+
+  // Enable, assuming active-high
+  GPIOC->BSRR = 1U << 15;
+}
+
+void enable_12V_tower(void) {
+  GPIOC->BSRR = (1U << (14 + 16));
+  GPIOC->OTYPER &= ~(1U << 14);
+  GPIOC->PUPDR &= ~(3U << (2 * 14));
+  GPIOC->OSPEEDR &= ~(3U << (2 * 14));
+
+  GPIOC->MODER &= ~(3U << (2 * 14));
+  GPIOC->MODER |= (1U << (2 * 14));
+
+  // Enable, assuming active-high
+  GPIOC->BSRR = 1U << 14;
+}
+
 void enable_12V(void) {
   GPIOC->BSRR = (1U << (13 + 16));
   GPIOC->OTYPER &= ~(1U << 13);
@@ -131,6 +158,28 @@ void enable_12V(void) {
 
   // Enable, assuming active-high
   GPIOC->BSRR = 1U << 13;
+}
+
+void redLedInit(void) {
+  GPIOA->MODER &= ~(3U << (2 * 12));
+  GPIOA->MODER |= (1U << (2 * 12)); // output
+
+  GPIOA->OTYPER &= ~(1U << 12); // push-pull
+
+  GPIOA->PUPDR &= ~(3U << (12 * 2)); // no pull
+
+  GPIOA->BSRR = (1U << 12); // high = LED ON
+}
+
+void greenLedInit(void) {
+  GPIOB->MODER &= ~(3U << (2 * 2));
+  GPIOB->MODER |= (1U << (2 * 2)); // output
+
+  GPIOB->OTYPER &= ~(1U << 2); // push-pull
+
+  GPIOB->PUPDR &= ~(3U << (2 * 2)); // no pull
+
+  GPIOB->BSRR = (1U << (2 + 16)); // low = LED off
 }
 
 void hardwareInit(void) {
@@ -147,7 +196,11 @@ void hardwareInit(void) {
 
   timer_init();
   enable_12V();
+  enable_12V_latch();
+  enable_12V_tower();
   latch_init();
+  redLedInit();
+  greenLedInit();
   led0Init();
 }
 
