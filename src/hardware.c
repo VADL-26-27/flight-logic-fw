@@ -1,5 +1,4 @@
 #include "hardware.h"
-#include "timer.h"
 static bool wait_register(volatile uint32_t *reg, uint32_t mask,
                           uint32_t expected) {
   uint32_t timeout = 1000000U;
@@ -202,19 +201,4 @@ void hardwareInit(void) {
   redLedInit();
   greenLedInit();
   led0Init();
-}
-
-void led_blink_poll(uint8_t enable) {
-  static uint8_t led_on;
-  static uint32_t last_toggle_ms;
-  uint32_t now = now_ms();
-
-  if (enable && (uint32_t)(now - last_toggle_ms) >= 200U) {
-    led_on = !led_on;
-    if (led_on)
-      GPIOA->BSRR = (1U << 16); // PA0 low = LED on
-    else
-      GPIOA->BSRR = (1U << 0); // PA0 high = LED off
-    last_toggle_ms = now;
-  }
 }

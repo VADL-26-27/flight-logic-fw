@@ -5,10 +5,8 @@ import csv
 import math
 import re
 from pathlib import Path
-import re
 import struct
 import sys
-import tempfile
 import time
 import zlib
 

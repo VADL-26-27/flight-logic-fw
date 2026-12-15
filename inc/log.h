@@ -61,13 +61,6 @@ typedef struct {
 } Imu2FlightBuf;
 
 void logger_init(flash_t *device);
-bool logger_booting(void);
-/* True if the log was cut off mid-flight. The logger then waits for
- * logger_set_resume() before it does anything else. */
-bool logger_get_resume_info(ResumeInfo *out);
-/* true: keep appending to the interrupted log. false: normal startup (an
- * interrupted log reads OCCUPIED and must be dumped and cleared). */
-void logger_set_resume(bool resume);
 void logger_poll(void);
 
 /* Reset recovery (see reset_failure_mode.h). logger_booting() is true until
